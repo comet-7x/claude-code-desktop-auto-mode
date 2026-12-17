@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an improvement or new capability
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow gap or friction you encountered.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Share how you would expect this to work.
+    validations:
+      required: true

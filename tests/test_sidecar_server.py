@@ -1,0 +1,329 @@
+"""ASGI integration tests for the pure-Python Safeguard Sidecar server."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from claude_auto_mode.config import SidecarConfig
+from claude_auto_mode.constants import SAFEGUARDS_BETA_HEADER
+from claude_auto_mode.safeguard.protocol import SseStreamAccumulator
+from claude_auto_mode.safeguard.server import create_sidecar_app
+from tests.conftest import make_mock_gateway_client, make_sse_bytes
+
+
+@pytest.mark.asyncio
+async def test_sidecar_auth_and_health() -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"id": "gpt-5", "object": "model"}]})
+
+    cfg = SidecarConfig(
+        master_key="sk-secret-local",
+        upstream_api_key="sk-magpie",
+        classifier_model="gpt-4o-mini",
+        model_aliases={"my-coding-model": "gpt-5"},
+    )
+    async with make_mock_gateway_client(upstream_handler=upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                health = await client.get("/healthz")
+                assert health.status_code == 200
+                assert health.json()["engine"] == "sidecar"
+
+                unauth = await client.get("/v1/models")
+                assert unauth.status_code == 401
+
+                authed = await client.get(
+                    "/v1/models", headers={"Authorization": "Bearer sk-secret-local"}
+                )
+                assert authed.status_code == 200
+                ids = {item["id"] for item in authed.json()["data"]}
+                assert {"gpt-5", "my-coding-model"}.issubset(ids)
+
+
+@pytest.mark.asyncio
+async def test_sidecar_non_stream_messages_injects_safeguard_results_and_strips_upstream() -> None:
+    seen_upstream_body: dict[str, Any] = {}
+    seen_upstream_headers: dict[str, str] = {}
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/messages":
+            seen_upstream_body.update(json.loads(request.content))
+            seen_upstream_headers.update({k.lower(): v for k, v in request.headers.items()})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "gpt-5",
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_01",
+                            "name": "Read",
+                            "input": {"file_path": "README.md"},
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"verdicts": {"toolu_01": {"outcome": "not_flagged"}}}
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = SidecarConfig(
+        master_key="sk-local",
+        upstream_api_key="sk-magpie",
+        classifier_api_key="sk-magpie",
+        classifier_model="gpt-4o-mini",
+        upstream_safeguards_mode="strip",
+        model_aliases={"my-coding-model": "gpt-5"},
+    )
+    async with make_mock_gateway_client(upstream_handler=upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                resp = await client.post(
+                    "/v1/messages",
+                    headers={
+                        "x-api-key": "sk-local",
+                        "anthropic-beta": SAFEGUARDS_BETA_HEADER,
+                    },
+                    json={
+                        "model": "my-coding-model",
+                        "max_tokens": 256,
+                        "safeguards": [
+                            {
+                                "type": "dangerous_tool_use",
+                                "classifier_context": {"v": 1, "permission_mode": "auto"},
+                            }
+                        ],
+                        "messages": [{"role": "user", "content": "read README"}],
+                    },
+                )
+
+    assert resp.status_code == 200
+    assert seen_upstream_body["model"] == "gpt-5"
+    assert "safeguards" not in seen_upstream_body
+    assert "anthropic-beta" not in seen_upstream_headers
+    assert seen_upstream_headers["x-api-key"] == "sk-magpie"
+
+    body = resp.json()
+    assert body["safeguard_results"] == [
+        {
+            "type": "dangerous_tool_use",
+            "status": {
+                "type": "available",
+                "tool_uses": {
+                    "toolu_01": {"type": "evaluated", "outcome": "not_flagged"},
+                },
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sidecar_streaming_injects_safeguard_results_into_message_delta() -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/messages":
+            sse_bytes = make_sse_bytes(
+                [
+                    ("message_start", {"type": "message_start", "message": {"id": "msg_stream"}}),
+                    (
+                        "content_block_start",
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": "toolu_stream_1",
+                                "name": "Read",
+                                "input": {},
+                            },
+                        },
+                    ),
+                    (
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": '{"file_path": "pyproject.toml"}',
+                            },
+                        },
+                    ),
+                    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                    (
+                        "message_delta",
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                            "usage": {"output_tokens": 18},
+                        },
+                    ),
+                    ("message_stop", {"type": "message_stop"}),
+                ]
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse_bytes,
+            )
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"verdicts": {"toolu_stream_1": {"outcome": "not_flagged"}}}
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = SidecarConfig(
+        master_key="sk-local",
+        classifier_model="gpt-4o-mini",
+    )
+    async with make_mock_gateway_client(upstream_handler=upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                async with client.stream(
+                    "POST",
+                    "/v1/messages",
+                    headers={
+                        "Authorization": "Bearer sk-local",
+                        "anthropic-beta": SAFEGUARDS_BETA_HEADER,
+                    },
+                    json={
+                        "model": "gpt-5",
+                        "stream": True,
+                        "safeguards": [{"type": "dangerous_tool_use"}],
+                        "messages": [{"role": "user", "content": "read pyproject"}],
+                    },
+                ) as resp:
+                    assert resp.status_code == 200
+                    acc = SseStreamAccumulator()
+                    streamed_frames = []
+                    async for chunk in resp.aiter_bytes():
+                        streamed_frames.extend(acc.feed(chunk))
+                    streamed_frames.extend(acc.flush())
+                    assert acc.saw_message_delta
+
+                delta_frame = next(f for f in streamed_frames if f.event == "message_delta")
+                delta_json = delta_frame.json_data()
+                assert delta_json is not None
+                assert (
+                    delta_json["delta"]["safeguard_results"][0]["status"]["tool_uses"][
+                        "toolu_stream_1"
+                    ]["outcome"]
+                    == "not_flagged"
+                )
+
+
+@pytest.mark.asyncio
+async def test_sidecar_passthrough_preserves_native_safeguard_results() -> None:
+    native_results = [
+        {
+            "type": "dangerous_tool_use",
+            "status": {
+                "type": "available",
+                "tool_uses": {
+                    "toolu_native": {
+                        "type": "evaluated",
+                        "outcome": "flagged",
+                        "explanation": "Upstream native block",
+                    }
+                },
+            },
+        }
+    ]
+    classifier_called = False
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal classifier_called
+        if request.url.path == "/v1/messages":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_native",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_native", "name": "Bash", "input": {}}
+                    ],
+                    "safeguard_results": native_results,
+                },
+            )
+        classifier_called = True
+        return httpx.Response(500)
+
+    cfg = SidecarConfig(
+        master_key="sk-local",
+        classifier_model="gpt-4o-mini",
+        upstream_safeguards_mode="passthrough",
+    )
+    async with make_mock_gateway_client(upstream_handler=upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                resp = await client.post(
+                    "/v1/messages",
+                    headers={"x-api-key": "sk-local", "anthropic-beta": SAFEGUARDS_BETA_HEADER},
+                    json={
+                        "model": "claude-sonnet",
+                        "safeguards": [{"type": "dangerous_tool_use"}],
+                        "messages": [],
+                    },
+                )
+
+    assert resp.status_code == 200
+    assert classifier_called is False
+    assert resp.json()["safeguard_results"] == native_results
+
+
+@pytest.mark.asyncio
+async def test_sidecar_upstream_unreachable_returns_502_anthropic_error() -> None:
+    def failing_upstream(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    cfg = SidecarConfig(master_key="sk-local", classifier_model="gpt-4o-mini")
+    async with make_mock_gateway_client(upstream_handler=failing_upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                resp = await client.post(
+                    "/v1/messages",
+                    headers={"x-api-key": "sk-local"},
+                    json={"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]},
+                )
+    assert resp.status_code == 502
+    assert resp.json()["error"]["type"] == "api_connection_error"

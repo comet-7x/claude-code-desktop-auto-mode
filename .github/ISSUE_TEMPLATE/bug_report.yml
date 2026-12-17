@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a bug with LiteLLM orchestration, the built-in Sidecar proxy, or CLI diagnostics
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Gateway Engine
+      options:
+        - litellm (LiteLLM Proxy + Magpie)
+        - sidecar (Built-in Python Sidecar)
+        - cli / doctor / service
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `cam --version`, `litellm --version`, macOS version, and Claude Desktop version
+      placeholder: "cam 0.1.0, litellm 1.108.0, macOS 15.x"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue, including sanitized output of `cam doctor` and `cam verify --both`. Never paste real API keys!
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `cam init ...`
+        2. Run `cam verify --both`
+        3. Observe error...
+    validations:
+      required: true

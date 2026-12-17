@@ -1,0 +1,155 @@
+"""Tests for Anthropic safeguard protocol helpers and SSE stream parsing."""
+
+from __future__ import annotations
+
+import json
+
+from claude_auto_mode.safeguard.protocol import (
+    SseFrame,
+    SseStreamAccumulator,
+    ToolVerdict,
+    build_safeguard_results,
+    build_synthetic_message_delta_frame,
+    extract_tool_uses_from_message,
+    inject_safeguard_results_into_message_delta,
+    inspect_safeguard_request,
+    strip_safeguards_for_upstream,
+)
+from tests.conftest import make_sse_bytes
+
+
+def test_inspect_and_strip_safeguard_request() -> None:
+    headers = {
+        "Anthropic-Beta": "prompt-caching-2024-07-31, dangerous-tool-use-2026-09-03",
+        "anthropic-version": "2023-06-01",
+    }
+    body = {
+        "model": "my-coding-model",
+        "safeguards": [
+            {
+                "type": "dangerous_tool_use",
+                "classifier_context": {"v": 1, "permission_mode": "auto"},
+            }
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    ctx = inspect_safeguard_request(headers, body)
+    assert ctx.enabled is True
+    assert ctx.has_beta_header is True
+    assert ctx.has_safeguards_body is True
+    assert ctx.permission_mode == "auto"
+
+    clean_headers, clean_body = strip_safeguards_for_upstream(headers, body)
+    assert clean_headers["Anthropic-Beta"] == "prompt-caching-2024-07-31"
+    assert "safeguards" not in clean_body
+
+
+def test_extract_tool_uses_from_message() -> None:
+    msg = {
+        "id": "msg_1",
+        "type": "message",
+        "content": [
+            {"type": "text", "text": "Let me read that."},
+            {"type": "tool_use", "id": "toolu_123", "name": "Read", "input": {"file_path": "a.py"}},
+        ],
+    }
+    calls = extract_tool_uses_from_message(msg)
+    assert len(calls) == 1
+    assert calls[0].id == "toolu_123"
+    assert calls[0].name == "Read"
+    assert calls[0].input_data == {"file_path": "a.py"}
+
+
+def test_sse_accumulator_handles_split_utf8_and_tool_delta() -> None:
+    raw_sse = make_sse_bytes(
+        [
+            ("message_start", {"type": "message_start", "message": {"id": "msg_1"}}),
+            (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "正在检查中文文件"},
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_abc",
+                        "name": "Read",
+                        "input": {},
+                    },
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"file_path": '},
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": '"README.md"}'},
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+            (
+                "message_delta",
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}},
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+    # Split byte-by-byte across multi-byte UTF-8 boundaries intentionally.
+    acc = SseStreamAccumulator()
+    frames: list[SseFrame] = []
+    for i in range(0, len(raw_sse), 7):
+        frames.extend(acc.feed(raw_sse[i : i + 7]))
+    frames.extend(acc.flush())
+
+    assert acc.saw_message_delta is True
+    assert len(acc.completed_tool_uses) == 1
+    assert acc.completed_tool_uses[0].id == "toolu_abc"
+    assert acc.completed_tool_uses[0].input_data == {"file_path": "README.md"}
+
+    text_payload = frames[2].json_data()
+    assert text_payload is not None
+    assert text_payload["delta"]["text"] == "正在检查中文文件"
+
+    results = build_safeguard_results(
+        [ToolVerdict(tool_use_id="toolu_abc", status="evaluated", outcome="not_flagged")]
+    )
+    delta_frame = next(f for f in frames if f.event == "message_delta")
+    injected = inject_safeguard_results_into_message_delta(delta_frame, results)
+    injected_json = json.loads(injected.data)
+    assert injected_json["delta"]["safeguard_results"][0]["status"]["tool_uses"]["toolu_abc"] == {
+        "type": "evaluated",
+        "outcome": "not_flagged",
+    }
+
+
+def test_build_synthetic_message_delta_frame() -> None:
+    results = build_safeguard_results([])
+    frame = build_synthetic_message_delta_frame(results, stop_reason="end_turn")
+    parsed = frame.json_data()
+    assert parsed is not None
+    assert parsed["delta"]["safeguard_results"][0]["status"]["type"] == "available"

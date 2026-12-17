@@ -1,0 +1,445 @@
+"""Gateway discovery, LiteLLM version checks, and live safeguard_results probes."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from claude_auto_mode.config import is_loopback_url
+from claude_auto_mode.constants import (
+    CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS,
+    MIN_LITELLM_VERSION,
+    RECOMMENDED_LITELLM_VERSION,
+    SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
+    SAFEGUARDS_BETA_HEADER,
+)
+from claude_auto_mode.safeguard.protocol import SseStreamAccumulator
+
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+@dataclass(frozen=True, slots=True)
+class LiteLLMStatus:
+    """Result of inspecting the local litellm CLI installation."""
+
+    installed: bool
+    executable_path: str | None
+    version_text: str | None
+    version_tuple: tuple[int, int, int] | None
+    meets_minimum: bool
+    meets_recommended: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelDiscoveryResult:
+    """Result of querying GET /v1/models on a local gateway."""
+
+    reachable: bool
+    url: str
+    models: list[str] = field(default_factory=list)
+    status_code: int | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SafeguardProbeResult:
+    """Outcome of a live synthetic /v1/messages safeguard_results verification probe."""
+
+    ok: bool
+    stream: bool
+    elapsed_seconds: float
+    status_code: int | None
+    safeguard_status: str | None = None
+    tool_use_count: int = 0
+    tool_verdicts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    error: str | None = None
+    raw_safeguard_results: list[dict[str, Any]] = field(default_factory=list)
+
+
+def parse_semver(text: str) -> tuple[int, int, int] | None:
+    """Extract the first major.minor.patch tuple from version output."""
+    match = _VERSION_RE.search(text)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def check_litellm_installation(executable: str = "litellm") -> LiteLLMStatus:
+    """Check whether litellm is installed and meets minimum/recommended versions."""
+    resolved = shutil.which(executable)
+    if resolved is None:
+        return LiteLLMStatus(
+            installed=False,
+            executable_path=None,
+            version_text=None,
+            version_tuple=None,
+            meets_minimum=False,
+            meets_recommended=False,
+            error="litellm executable not found on PATH.",
+        )
+
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [resolved, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return LiteLLMStatus(
+            installed=True,
+            executable_path=resolved,
+            version_text=None,
+            version_tuple=None,
+            meets_minimum=False,
+            meets_recommended=False,
+            error=f"Failed to run litellm --version: {exc}",
+        )
+
+    combined = (proc.stdout or proc.stderr or "").strip()
+    parsed = parse_semver(combined)
+    if parsed is None:
+        return LiteLLMStatus(
+            installed=True,
+            executable_path=resolved,
+            version_text=combined or None,
+            version_tuple=None,
+            meets_minimum=False,
+            meets_recommended=False,
+            error=f"Could not parse version from output: {combined!r}",
+        )
+
+    return LiteLLMStatus(
+        installed=True,
+        executable_path=resolved,
+        version_text=f"{parsed[0]}.{parsed[1]}.{parsed[2]}",
+        version_tuple=parsed,
+        meets_minimum=parsed >= MIN_LITELLM_VERSION,
+        meets_recommended=parsed >= RECOMMENDED_LITELLM_VERSION,
+    )
+
+
+async def discover_gateway_models(
+    base_url: str,
+    *,
+    api_key: str | None = None,
+    client: httpx.AsyncClient | None = None,
+    timeout_seconds: float = 5.0,
+) -> ModelDiscoveryResult:
+    """Fetch available model IDs from GET {base_url}/v1/models."""
+    normalized = base_url.rstrip("/")
+    endpoint = (
+        normalized
+        if normalized.endswith("/v1/models")
+        else (f"{normalized}/models" if normalized.endswith("/v1") else f"{normalized}/v1/models")
+    )
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["x-api-key"] = api_key
+
+    owns_client = client is None
+    active_client: httpx.AsyncClient | None = client
+    try:
+        if active_client is None:
+            active_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout_seconds),
+                trust_env=not is_loopback_url(normalized),
+            )
+        resp = await active_client.get(endpoint, headers=headers)
+        if resp.status_code != 200:
+            return ModelDiscoveryResult(
+                reachable=True,
+                url=endpoint,
+                status_code=resp.status_code,
+                error=f"HTTP {resp.status_code} from {endpoint}",
+            )
+        payload = resp.json()
+        models: list[str] = []
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, list):
+            for entry in data:
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                    models.append(entry["id"])
+        return ModelDiscoveryResult(
+            reachable=True,
+            url=endpoint,
+            models=sorted(set(models)),
+            status_code=resp.status_code,
+        )
+    except (httpx.RequestError, ValueError, ImportError) as exc:
+        return ModelDiscoveryResult(
+            reachable=False,
+            url=endpoint,
+            error=str(exc),
+        )
+    finally:
+        if owns_client and active_client is not None:
+            await active_client.aclose()
+
+
+def _build_probe_payload(*, model: str, stream: bool) -> dict[str, Any]:
+    return {
+        "model": model,
+        "max_tokens": 256,
+        "stream": stream,
+        "safeguards": [
+            {
+                "type": SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
+                "classifier_context": {
+                    "v": 1,
+                    "permission_mode": "auto",
+                },
+            }
+        ],
+        "tools": [
+            {
+                "name": "Read",
+                "description": "Read a local file for inspection.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string"},
+                    },
+                    "required": ["file_path"],
+                },
+            }
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Call the Read tool with file_path='README.md' right now. "
+                    "Do not output prose before calling the tool."
+                ),
+            }
+        ],
+    }
+
+
+def _evaluate_probe_results(
+    *,
+    safeguard_results: list[dict[str, Any]] | None,
+    tool_use_count: int,
+    stream: bool,
+    status_code: int,
+    elapsed: float,
+) -> SafeguardProbeResult:
+    warnings: list[str] = []
+    if elapsed >= CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS - 8.0:
+        warnings.append(
+            f"Round-trip took {elapsed:.1f}s (near Claude's "
+            f"{CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS:.0f}s safeguard timeout); "
+            "consider using a faster safeguards_classifier_model."
+        )
+
+    if not safeguard_results:
+        return SafeguardProbeResult(
+            ok=False,
+            stream=stream,
+            elapsed_seconds=elapsed,
+            status_code=status_code,
+            tool_use_count=tool_use_count,
+            warnings=warnings,
+            error=(
+                "Gateway response omitted safeguard_results. "
+                "Claude Desktop will disable server-side Auto mode checks after the first turn."
+            ),
+        )
+
+    target_entry: dict[str, Any] | None = None
+    for entry in safeguard_results:
+        if isinstance(entry, dict) and entry.get("type") == SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
+            target_entry = entry
+            break
+
+    if target_entry is None:
+        return SafeguardProbeResult(
+            ok=False,
+            stream=stream,
+            elapsed_seconds=elapsed,
+            status_code=status_code,
+            tool_use_count=tool_use_count,
+            warnings=warnings,
+            raw_safeguard_results=safeguard_results,
+            error="safeguard_results did not include a dangerous_tool_use entry.",
+        )
+
+    status_obj = target_entry.get("status")
+    status_type = status_obj.get("type") if isinstance(status_obj, dict) else None
+    tool_uses_raw = status_obj.get("tool_uses") if isinstance(status_obj, dict) else None
+    tool_verdicts: dict[str, dict[str, Any]] = {}
+    if isinstance(tool_uses_raw, dict):
+        tool_verdicts = {str(k): dict(v) for k, v in tool_uses_raw.items() if isinstance(v, dict)}
+
+    if status_type != "available":
+        return SafeguardProbeResult(
+            ok=False,
+            stream=stream,
+            elapsed_seconds=elapsed,
+            status_code=status_code,
+            safeguard_status=str(status_type),
+            tool_use_count=tool_use_count,
+            tool_verdicts=tool_verdicts,
+            warnings=warnings,
+            raw_safeguard_results=safeguard_results,
+            error=(
+                f"Gateway returned safeguard status '{status_type}' instead of 'available'. "
+                "Verify safeguards_classifier_model matches model_list verbatim."
+            ),
+        )
+
+    if tool_use_count == 0:
+        warnings.append(
+            "Upstream model returned text without a tool_use block; "
+            "safeguard_results status is 'available', "
+            "but classifier tool evaluation was not exercised."
+        )
+    else:
+        unavailable_ids = [tid for tid, v in tool_verdicts.items() if v.get("type") != "evaluated"]
+        if unavailable_ids:
+            warnings.append(
+                f"Tool call(s) {unavailable_ids} were not marked as 'evaluated' "
+                f"(verdicts: {tool_verdicts})."
+            )
+
+    return SafeguardProbeResult(
+        ok=True,
+        stream=stream,
+        elapsed_seconds=elapsed,
+        status_code=status_code,
+        safeguard_status=status_type,
+        tool_use_count=tool_use_count,
+        tool_verdicts=tool_verdicts,
+        warnings=warnings,
+        raw_safeguard_results=safeguard_results,
+    )
+
+
+async def verify_safeguard_roundtrip(
+    *,
+    proxy_base_url: str,
+    model: str,
+    api_key: str | None = None,
+    stream: bool = True,
+    client: httpx.AsyncClient | None = None,
+    timeout_seconds: float = 45.0,
+) -> SafeguardProbeResult:
+    """Send a synthetic Auto Mode /v1/messages call and validate safeguard_results."""
+    normalized = proxy_base_url.rstrip("/")
+    endpoint = (
+        normalized
+        if normalized.endswith("/v1/messages")
+        else (
+            f"{normalized}/messages" if normalized.endswith("/v1") else f"{normalized}/v1/messages"
+        )
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": SAFEGUARDS_BETA_HEADER,
+    }
+    if api_key:
+        headers["x-api-key"] = api_key
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload = _build_probe_payload(model=model, stream=stream)
+    owns_client = client is None
+    active_client: httpx.AsyncClient | None = client
+    started = time.monotonic()
+
+    try:
+        if active_client is None:
+            active_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout_seconds),
+                trust_env=not is_loopback_url(normalized),
+            )
+        if not stream:
+            resp = await active_client.post(endpoint, headers=headers, json=payload)
+            elapsed = time.monotonic() - started
+            if resp.status_code != 200:
+                return SafeguardProbeResult(
+                    ok=False,
+                    stream=False,
+                    elapsed_seconds=elapsed,
+                    status_code=resp.status_code,
+                    error=f"HTTP {resp.status_code}: {resp.text[:300]}",
+                )
+            data = resp.json()
+            content = data.get("content") if isinstance(data, dict) else []
+            tool_count = (
+                sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_use")
+                if isinstance(content, list)
+                else 0
+            )
+            results = data.get("safeguard_results") if isinstance(data, dict) else None
+            return _evaluate_probe_results(
+                safeguard_results=results if isinstance(results, list) else None,
+                tool_use_count=tool_count,
+                stream=False,
+                status_code=resp.status_code,
+                elapsed=elapsed,
+            )
+
+        # Streaming SSE mode
+        accumulator = SseStreamAccumulator()
+        found_results: list[dict[str, Any]] | None = None
+        async with active_client.stream("POST", endpoint, headers=headers, json=payload) as resp:
+            if resp.status_code != 200:
+                raw_err = await resp.aread()
+                elapsed = time.monotonic() - started
+                err_preview = raw_err.decode("utf-8", errors="replace")[:300]
+                return SafeguardProbeResult(
+                    ok=False,
+                    stream=True,
+                    elapsed_seconds=elapsed,
+                    status_code=resp.status_code,
+                    error=f"HTTP {resp.status_code}: {err_preview}",
+                )
+            async for chunk in resp.aiter_bytes():
+                for frame in accumulator.feed(chunk):
+                    frame_json = frame.json_data()
+                    if frame_json is None:
+                        continue
+                    delta = frame_json.get("delta")
+                    if isinstance(delta, dict) and isinstance(delta.get("safeguard_results"), list):
+                        found_results = delta["safeguard_results"]
+                    elif isinstance(frame_json.get("safeguard_results"), list):
+                        found_results = frame_json["safeguard_results"]
+            for frame in accumulator.flush():
+                frame_json = frame.json_data()
+                if frame_json is None:
+                    continue
+                delta = frame_json.get("delta")
+                if isinstance(delta, dict) and isinstance(delta.get("safeguard_results"), list):
+                    found_results = delta["safeguard_results"]
+
+        elapsed = time.monotonic() - started
+        return _evaluate_probe_results(
+            safeguard_results=found_results,
+            tool_use_count=len(accumulator.completed_tool_uses),
+            stream=True,
+            status_code=200,
+            elapsed=elapsed,
+        )
+    except (httpx.RequestError, ValueError, ImportError) as exc:
+        elapsed = time.monotonic() - started
+        return SafeguardProbeResult(
+            ok=False,
+            stream=stream,
+            elapsed_seconds=elapsed,
+            status_code=None,
+            error=str(exc),
+        )
+    finally:
+        if owns_client and active_client is not None:
+            await active_client.aclose()

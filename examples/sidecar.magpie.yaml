@@ -1,0 +1,34 @@
+# Built-in Pure-Python Safeguard Sidecar configuration (zero LiteLLM dependency)
+# Save to ~/.config/claude-auto-mode/sidecar.yaml (chmod 600) or generate via:
+#   cam init --engine sidecar
+
+server:
+  host: 127.0.0.1
+  port: 4000
+  # Replace with a strong random local key (`cam init` generates one automatically)
+  master_key: sk-local-sidecar-change-me
+
+upstream:
+  # Magpie local gateway (default port 3425)
+  base_url: http://127.0.0.1:3425
+  api_key: magpie-local-key
+  # strip: removes dangerous-tool-use beta header & safeguards field before forwarding to non-Claude upstreams
+  # passthrough: forwards safeguards upstream and only runs sidecar classifier if upstream omits safeguard_results
+  safeguards_mode: strip
+  # Optional model alias rewrite if Claude Desktop selects a custom model label
+  model_aliases:
+    my-coding-model: gpt-5
+
+classifier:
+  protocol: openai # openai (/v1/chat/completions) or anthropic (/v1/messages)
+  base_url: http://127.0.0.1:3425/v1
+  api_key: magpie-local-key
+  # Choose a fast, trusted model so evaluation finishes well under Claude's 30s limit
+  model: gpt-4o-mini
+  timeout_seconds: 25.0
+  tool_result_char_limit: 500
+  transcript_char_budget: 24000
+  transcript_entry_char_limit: 2000
+  # unavailable: matches LiteLLM schema when classifier errors/times out
+  # flag: fail-closed (marks tool call as flagged for manual confirmation on classifier failure)
+  fail_mode: unavailable
