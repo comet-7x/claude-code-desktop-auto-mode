@@ -35,7 +35,8 @@ def test_inspect_and_fix_claude_code_settings(tmp_path: Path) -> None:
     assert report.source_location == "env"
 
     backup = fix_claude_code_settings(settings_path, action="remove")
-    assert backup is not None and backup.exists()
+    assert backup is not None
+    assert backup.exists()
 
     reloaded = json.loads(settings_path.read_text(encoding="utf-8"))
     assert "CLAUDE_CODE_AUTO_MODE_SERVER" not in reloaded["env"]

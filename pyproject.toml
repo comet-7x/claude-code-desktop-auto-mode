@@ -87,14 +87,22 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = [
-  "E",   # pycodestyle errors
-  "F",   # pyflakes
-  "I",   # isort
-  "B",   # flake8-bugbear
-  "UP",  # pyupgrade
-  "SIM", # flake8-simplify
-  "S",   # flake8-bandit
-  "RUF", # ruff-specific
+  "E",     # pycodestyle errors
+  "W",     # pycodestyle warnings
+  "F",     # pyflakes
+  "I",     # isort
+  "N",     # pep8-naming
+  "B",     # flake8-bugbear
+  "UP",    # pyupgrade
+  "ASYNC", # flake8-async (prevents blocking calls in async code)
+  "C4",    # flake8-comprehensions
+  "PIE",   # flake8-pie
+  "PT",    # flake8-pytest-style
+  "PTH",   # flake8-use-pathlib
+  "RET",   # flake8-return
+  "SIM",   # flake8-simplify
+  "S",     # flake8-bandit
+  "RUF",   # ruff-specific
 ]
 ignore = [
   "S101", # allow assert in tests (handled cleanly via per-file-ignores too)

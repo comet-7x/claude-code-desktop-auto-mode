@@ -7,19 +7,29 @@ Thank you for helping improve `claude-code-desktop-auto-mode`.
 ```bash
 git clone https://github.com/comet-7x/claude-code-desktop-auto-mode.git
 cd claude-code-desktop-auto-mode
-uv sync --extra dev
+make sync
+make precommit-install
 ```
 
 ## Quality Checks
 
-Before opening a pull request, run:
+Before opening a pull request, run the single-command gate or individual targets defined in `Makefile` and [AGENTS.md](AGENTS.md):
 
 ```bash
-uv run ruff check src tests
-uv run ruff format --check src tests
-uv run mypy src
-uv run pytest
+make check          # ruff check + ruff format --check + mypy src + pytest
+make precommit-run  # uvx pre-commit run --all-files
 ```
+
+For quick formatting and auto-fixes during editing:
+
+```bash
+make format
+make lint-fix
+```
+
+## Coding Rules
+
+All Python rules (`ruff`, `mypy --strict`, `pytest`, loopback proxy isolation, and secret handling) are documented in [AGENTS.md](AGENTS.md) and mirrored in [CLAUDE.md](CLAUDE.md) for AI coding assistants.
 
 ## Security & Privacy Guidelines
 

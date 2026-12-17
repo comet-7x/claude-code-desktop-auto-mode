@@ -133,6 +133,17 @@ cam verify --both
 - **超时控制：** 分类器单次评估需控制在 `30` 秒内（侧车默认 `25` 秒超时），建议选用响应速度较快的模型担任分类器。
 - **密钥安全：** 生成的配置文件权限自动设为 `0600`，`cam doctor` 与 `cam service logs` 会自动对 Bearer Token 与 `sk-` 密钥脱敏，且 `cam claude-config` 不会读取或打印 `Claude-3p` 中的加密密钥。
 
+## 开发与代码规范
+
+本仓库已沉淀统一的工程规范、Ruff / Mypy / Pytest 检查规则与 `uvx pre-commit` 钩子配置，方便人类开发者与 AI 编程助手协同使用（详见 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md) 与 [Makefile](Makefile)）：
+
+```bash
+make sync               # 通过 uv 初始化虚拟环境与开发依赖
+make precommit-install  # 通过 uvx 安装 pre-commit 与 pre-push 钩子
+make check              # 一键运行 ruff check + format-check + mypy + pytest
+make precommit-run      # 对全量文件执行 pre-commit 检查
+```
+
 ## 延伸阅读
 
 - [架构与 Safeguard 协议解析](docs/architecture.zh-CN.md)（[English](docs/architecture.md)）

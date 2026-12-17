@@ -132,6 +132,17 @@ cam verify --both
 - **Data sent to classifier:** When evaluating a tool call, both LiteLLM and the built-in Sidecar send bounded conversation context and up to the first `500` characters of each `tool_result` to your configured classifier model. Pick a trusted provider channel and a fast model so classification stays well below Claude's 30-second timeout.
 - **Secret handling:** Generated config files use `0600` permissions. `cam doctor` and `cam service logs` mask API keys and bearer tokens, and `cam claude-config` never reads or prints encrypted keys from `Claude-3p`.
 
+## Development & Code Quality
+
+Engineering standards, `ruff` / `mypy` / `pytest` rules, and `uvx pre-commit` workflows are documented in [AGENTS.md](AGENTS.md) (with a companion [CLAUDE.md](CLAUDE.md) and [Makefile](Makefile)):
+
+```bash
+make sync               # Install project + dev dependencies via uv
+make precommit-install  # Install pre-commit & pre-push git hooks via uvx
+make check              # Run ruff check, ruff format --check, mypy src, and pytest
+make precommit-run      # Run all pre-commit hooks across the repository
+```
+
 ## Documentation
 
 - [Architecture & Safeguard Wire Protocol](docs/architecture.md)

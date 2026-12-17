@@ -254,7 +254,7 @@ class SseStreamAccumulator:
 
     def finalize_pending_tool_uses(self) -> list[ToolUseCall]:
         """Close any tool_use blocks that did not receive content_block_stop yet."""
-        for index in sorted(list(self._tool_blocks)):
+        for index in sorted(self._tool_blocks):
             block = self._tool_blocks.pop(index)
             self.completed_tool_uses.append(block.build_call())
         return self.completed_tool_uses

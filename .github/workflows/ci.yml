@@ -24,16 +24,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install project and dev dependencies
-        run: uv sync --extra dev
+        run: make sync
 
-      - name: Run Ruff lint
-        run: uv run ruff check src tests
-
-      - name: Run Ruff format check
-        run: uv run ruff format --check src tests
-
-      - name: Run Mypy strict typecheck
-        run: uv run mypy src
-
-      - name: Run Pytest suite
-        run: uv run pytest
+      - name: Run full quality gate (ruff, format, mypy, pytest)
+        run: make check
