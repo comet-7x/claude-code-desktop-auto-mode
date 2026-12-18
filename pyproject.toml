@@ -144,19 +144,6 @@ ignore = [
 ]
 "src/claude_auto_mode/constants.py" = ["S105"]
 
-# Temporary grandfathered hotspots. Keep these narrow and remove each entry
-# when the corresponding architecture-level call site is refactored.
-"src/claude_auto_mode/claude_inspector.py" = ["C90", "PLR0912", "PLR0915", "PLR1702", "TRY004", "ANN401"]
-"src/claude_auto_mode/cli.py" = ["PLR0913", "FBT"]
-"src/claude_auto_mode/config.py" = ["C90", "PLR0912", "PLR0913", "PLR0915", "PLR2004", "TRY004", "ANN401"]
-"src/claude_auto_mode/probe.py" = ["C90", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "PLR2004"]
-"src/claude_auto_mode/safeguard/classifier.py" = ["PLR2004", "ANN401", "BLE001"]
-"src/claude_auto_mode/safeguard/protocol.py" = ["ANN401"]
-"src/claude_auto_mode/safeguard/rules.py" = ["ANN401"]
-"src/claude_auto_mode/safeguard/server.py" = ["ANN401"]
-"src/claude_auto_mode/service.py" = ["PLR0913"]
-"tests/test_sidecar_server.py" = ["C90", "PLR0915", "PLR1702"]
-
 [tool.ruff.lint.mccabe]
 max-complexity = 10
 

@@ -37,6 +37,9 @@ ClassifierProtocol = Literal["openai", "anthropic"]
 UpstreamSafeguardsMode = Literal["strip", "passthrough"]
 ClassifierFailMode = Literal["unavailable", "flag"]
 
+_MAX_PORT = 65535
+_MIN_MASK_SHOW_LEN = 16
+
 
 def generate_master_key(prefix: str = "sk-local-cam") -> str:
     """Generate a high-entropy local proxy API key."""
@@ -175,12 +178,12 @@ def validate_http_url(url: str, *, field_name: str) -> list[ValidationIssue]:
             )
         )
         return issues
-    if port is not None and not (1 <= port <= 65535):
+    if port is not None and not (1 <= port <= _MAX_PORT):
         issues.append(
             ValidationIssue(
                 severity="error",
                 code="INVALID_URL_PORT",
-                message=f"{field_name} port must be between 1 and 65535.",
+                message=f"{field_name} port must be between 1 and {_MAX_PORT}.",
             )
         )
     return issues
@@ -192,7 +195,7 @@ def mask_secret(value: str | None) -> str:
         return "<empty>"
     if value.startswith("os.environ/"):
         return value
-    if len(value) < 16:
+    if len(value) < _MIN_MASK_SHOW_LEN:
         return "*" * len(value)
     return f"{value[:4]}...{value[-4:]}"
 
@@ -295,33 +298,10 @@ class SidecarConfig:
         upstream = _as_dict(raw.get("upstream"), "upstream")
         classifier = _as_dict(raw.get("classifier"), "classifier")
 
-        aliases_raw = upstream.get("model_aliases")
-        if aliases_raw is None:
-            aliases_raw = {}
-        if not isinstance(aliases_raw, dict):
-            raise ValueError("'upstream.model_aliases' must be a mapping")
-        aliases: dict[str, str] = {}
-        for k, v in aliases_raw.items():
-            if not isinstance(k, str) or not isinstance(v, str):
-                raise ValueError("'upstream.model_aliases' keys and values must be strings")
-            aliases[k] = v
-
-        protocol = _get_str(classifier, "protocol", "openai", "classifier")
-        if protocol not in ("openai", "anthropic"):
-            raise ValueError("classifier.protocol must be 'openai' or 'anthropic'")
-
-        safeguards_mode = _get_str(upstream, "safeguards_mode", "strip", "upstream")
-        if safeguards_mode not in ("strip", "passthrough"):
-            raise ValueError("upstream.safeguards_mode must be 'strip' or 'passthrough'")
-
-        fail_mode = _get_str(classifier, "fail_mode", "flag", "classifier")
-        if fail_mode not in ("unavailable", "flag"):
-            raise ValueError("classifier.fail_mode must be 'unavailable' or 'flag'")
-
-        custom_prompt_raw = classifier.get("custom_policy_prompt")
-        if custom_prompt_raw is not None and not isinstance(custom_prompt_raw, str):
-            raise ValueError("'classifier.custom_policy_prompt' must be a string")
-
+        aliases = _parse_model_aliases(upstream.get("model_aliases"))
+        protocol, safeguards_mode, fail_mode, custom_prompt = _parse_sidecar_policies(
+            upstream, classifier
+        )
         upstream_url = _get_str(upstream, "base_url", DEFAULT_MAGPIE_BASE_URL, "upstream").rstrip(
             "/"
         )
@@ -329,13 +309,12 @@ class SidecarConfig:
         classifier_url = _get_str(
             classifier, "base_url", DEFAULT_MAGPIE_OPENAI_BASE_URL, "classifier"
         ).rstrip("/")
-
-        if "api_key" in classifier:
-            classifier_api_key = _get_str(classifier, "api_key", "", "classifier")
-        elif is_loopback_url(upstream_url) and is_loopback_url(classifier_url):
-            classifier_api_key = upstream_api_key
-        else:
-            classifier_api_key = ""
+        classifier_api_key = _resolve_classifier_api_key(
+            classifier,
+            upstream_url=upstream_url,
+            upstream_api_key=upstream_api_key,
+            classifier_url=classifier_url,
+        )
 
         return cls(
             host=_get_str(server, "host", DEFAULT_HOST, "server"),
@@ -359,7 +338,7 @@ class SidecarConfig:
             classifier_base_url=classifier_url,
             classifier_api_key=classifier_api_key,
             classifier_model=strip_provider_prefix(_get_str(classifier, "model", "", "classifier")),
-            classifier_protocol=protocol,  # type: ignore[arg-type]
+            classifier_protocol=protocol,
             classifier_timeout_seconds=_get_number(
                 classifier, "timeout_seconds", DEFAULT_CLASSIFIER_TIMEOUT_SECONDS, "classifier"
             ),
@@ -375,18 +354,78 @@ class SidecarConfig:
                 DEFAULT_TRANSCRIPT_ENTRY_CHAR_LIMIT,
                 "classifier",
             ),
-            upstream_safeguards_mode=safeguards_mode,  # type: ignore[arg-type]
-            fail_mode=fail_mode,  # type: ignore[arg-type]
-            custom_policy_prompt=custom_prompt_raw,
+            upstream_safeguards_mode=safeguards_mode,
+            fail_mode=fail_mode,
+            custom_policy_prompt=custom_prompt,
             model_aliases=aliases,
         )
 
 
-def _as_dict(value: Any, section: str) -> dict[str, Any]:
+def _parse_model_aliases(aliases_raw: object) -> dict[str, str]:
+    if aliases_raw is None:
+        return {}
+    if not isinstance(aliases_raw, dict):
+        raise TypeError("'upstream.model_aliases' must be a mapping")
+    aliases: dict[str, str] = {}
+    for k, v in aliases_raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise TypeError("'upstream.model_aliases' keys and values must be strings")
+        aliases[k] = v
+    return aliases
+
+
+def _parse_sidecar_policies(
+    upstream: Mapping[str, Any], classifier: Mapping[str, Any]
+) -> tuple[ClassifierProtocol, UpstreamSafeguardsMode, ClassifierFailMode, str | None]:
+    protocol_raw = _get_str(classifier, "protocol", "openai", "classifier")
+    if protocol_raw == "openai":
+        protocol: ClassifierProtocol = "openai"
+    elif protocol_raw == "anthropic":
+        protocol = "anthropic"
+    else:
+        raise ValueError("classifier.protocol must be 'openai' or 'anthropic'")
+
+    mode_raw = _get_str(upstream, "safeguards_mode", "strip", "upstream")
+    if mode_raw == "strip":
+        safeguards_mode: UpstreamSafeguardsMode = "strip"
+    elif mode_raw == "passthrough":
+        safeguards_mode = "passthrough"
+    else:
+        raise ValueError("upstream.safeguards_mode must be 'strip' or 'passthrough'")
+
+    fail_raw = _get_str(classifier, "fail_mode", "flag", "classifier")
+    if fail_raw == "unavailable":
+        fail_mode: ClassifierFailMode = "unavailable"
+    elif fail_raw == "flag":
+        fail_mode = "flag"
+    else:
+        raise ValueError("classifier.fail_mode must be 'unavailable' or 'flag'")
+
+    custom_prompt_raw = classifier.get("custom_policy_prompt")
+    if custom_prompt_raw is not None and not isinstance(custom_prompt_raw, str):
+        raise TypeError("'classifier.custom_policy_prompt' must be a string")
+    return protocol, safeguards_mode, fail_mode, custom_prompt_raw
+
+
+def _resolve_classifier_api_key(
+    classifier: Mapping[str, Any],
+    *,
+    upstream_url: str,
+    upstream_api_key: str,
+    classifier_url: str,
+) -> str:
+    if "api_key" in classifier:
+        return _get_str(classifier, "api_key", "", "classifier")
+    if is_loopback_url(upstream_url) and is_loopback_url(classifier_url):
+        return upstream_api_key
+    return ""
+
+
+def _as_dict(value: object, section: str) -> dict[str, Any]:
     if value is None:
         return {}
     if not isinstance(value, dict):
-        raise ValueError(f"Section '{section}' must be a mapping")
+        raise TypeError(f"Section '{section}' must be a mapping")
     return value
 
 
@@ -395,7 +434,7 @@ def _get_str(mapping: Mapping[str, Any], key: str, default: str, section: str) -
         return default
     val = mapping[key]
     if not isinstance(val, str):
-        raise ValueError(f"'{section}.{key}' must be a string, got {type(val).__name__}")
+        raise TypeError(f"'{section}.{key}' must be a string, got {type(val).__name__}")
     return val
 
 
@@ -404,7 +443,7 @@ def _get_bool(mapping: Mapping[str, Any], key: str, *, default: bool, section: s
         return default
     val = mapping[key]
     if not isinstance(val, bool):
-        raise ValueError(f"'{section}.{key}' must be a boolean, got {type(val).__name__}")
+        raise TypeError(f"'{section}.{key}' must be a boolean, got {type(val).__name__}")
     return val
 
 
@@ -413,7 +452,7 @@ def _get_int(mapping: Mapping[str, Any], key: str, default: int, section: str) -
         return default
     val = mapping[key]
     if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"'{section}.{key}' must be an integer, got {type(val).__name__}")
+        raise TypeError(f"'{section}.{key}' must be an integer, got {type(val).__name__}")
     return val
 
 
@@ -422,48 +461,52 @@ def _get_number(mapping: Mapping[str, Any], key: str, default: float, section: s
         return default
     val = mapping[key]
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"'{section}.{key}' must be a number, got {type(val).__name__}")
+        raise TypeError(f"'{section}.{key}' must be a number, got {type(val).__name__}")
     return float(val)
 
 
-def build_litellm_config(
-    *,
-    coding_model_name: str,
-    upstream_coding_model_id: str,
-    magpie_openai_base_url: str = DEFAULT_MAGPIE_OPENAI_BASE_URL,
-    magpie_api_key: str = "magpie-local-key",
-    master_key: str | None = None,
-    classifier_model_name: str | None = None,
-    upstream_classifier_model_id: str | None = None,
-    tool_result_char_limit: int | None = None,
-    custom_classifier_prompt: str | None = None,
-) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class LiteLLMConfigSpec:
+    """Options used to generate a LiteLLM Proxy safeguard configuration dictionary."""
+
+    coding_model_name: str
+    upstream_coding_model_id: str
+    magpie_openai_base_url: str = DEFAULT_MAGPIE_OPENAI_BASE_URL
+    magpie_api_key: str = "magpie-local-key"
+    master_key: str | None = None
+    classifier_model_name: str | None = None
+    upstream_classifier_model_id: str | None = None
+    tool_result_char_limit: int | None = None
+    custom_classifier_prompt: str | None = None
+
+
+def build_litellm_config(spec: LiteLLMConfigSpec) -> dict[str, Any]:
     """Build a LiteLLM Proxy configuration dictionary for Claude Desktop Auto Mode."""
-    resolved_master_key = master_key or generate_master_key("sk-local-litellm")
-    base_url = magpie_openai_base_url.rstrip("/")
+    resolved_master_key = spec.master_key or generate_master_key("sk-local-litellm")
+    base_url = spec.magpie_openai_base_url.rstrip("/")
 
     model_list: list[dict[str, Any]] = [
         {
-            "model_name": coding_model_name,
+            "model_name": spec.coding_model_name,
             "litellm_params": {
-                "model": normalize_openai_model_for_litellm(upstream_coding_model_id),
+                "model": normalize_openai_model_for_litellm(spec.upstream_coding_model_id),
                 "api_base": base_url,
-                "api_key": magpie_api_key,
+                "api_key": spec.magpie_api_key,
             },
         }
     ]
 
-    effective_classifier_name = coding_model_name
-    if classifier_model_name and classifier_model_name != coding_model_name:
-        effective_classifier_name = classifier_model_name
-        classifier_target = upstream_classifier_model_id or upstream_coding_model_id
+    effective_classifier_name = spec.coding_model_name
+    if spec.classifier_model_name and spec.classifier_model_name != spec.coding_model_name:
+        effective_classifier_name = spec.classifier_model_name
+        classifier_target = spec.upstream_classifier_model_id or spec.upstream_coding_model_id
         model_list.append(
             {
-                "model_name": classifier_model_name,
+                "model_name": spec.classifier_model_name,
                 "litellm_params": {
                     "model": normalize_openai_model_for_litellm(classifier_target),
                     "api_base": base_url,
-                    "api_key": magpie_api_key,
+                    "api_key": spec.magpie_api_key,
                 },
             }
         )
@@ -472,10 +515,12 @@ def build_litellm_config(
         "master_key": resolved_master_key,
         "safeguards_classifier_model": effective_classifier_name,
     }
-    if tool_result_char_limit is not None:
-        general_settings["safeguards_classifier_tool_result_char_limit"] = tool_result_char_limit
-    if custom_classifier_prompt:
-        general_settings["safeguards_classifier_prompt"] = custom_classifier_prompt
+    if spec.tool_result_char_limit is not None:
+        general_settings["safeguards_classifier_tool_result_char_limit"] = (
+            spec.tool_result_char_limit
+        )
+    if spec.custom_classifier_prompt:
+        general_settings["safeguards_classifier_prompt"] = spec.custom_classifier_prompt
 
     return {
         "model_list": model_list,
@@ -483,116 +528,111 @@ def build_litellm_config(
     }
 
 
-def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
-    """Validate a LiteLLM config dict against Claude Auto Mode safeguard requirements."""
-    issues: list[ValidationIssue] = []
-
-    model_list = raw.get("model_list")
-    if not isinstance(model_list, list) or not model_list:
+def _validate_litellm_api_base(
+    idx: int, raw_api_base: object, issues: list[ValidationIssue]
+) -> str:
+    if raw_api_base is None:
+        return ""
+    if not isinstance(raw_api_base, str):
         issues.append(
             ValidationIssue(
                 severity="error",
-                code="MISSING_MODEL_LIST",
-                message="model_list must be a non-empty list of model entries.",
+                code="INVALID_URL",
+                message=f"model_list[{idx}].litellm_params.api_base must be a string.",
             )
         )
-        return issues
+        return ""
+    issues.extend(
+        validate_http_url(raw_api_base, field_name=f"model_list[{idx}].litellm_params.api_base")
+    )
+    return raw_api_base
 
-    model_names: set[str] = set()
-    for idx, entry in enumerate(model_list):
-        if not isinstance(entry, dict):
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    code="INVALID_MODEL_ENTRY",
-                    message=f"model_list[{idx}] must be a mapping.",
-                )
+
+def _validate_litellm_model_entry(
+    idx: int, entry: object, issues: list[ValidationIssue]
+) -> str | None:
+    if not isinstance(entry, dict):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_MODEL_ENTRY",
+                message=f"model_list[{idx}] must be a mapping.",
             )
-            continue
-        name = entry.get("model_name")
-        if not isinstance(name, str) or not name.strip():
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    code="MISSING_MODEL_NAME",
-                    message=f"model_list[{idx}].model_name must be a non-empty string.",
-                )
-            )
-        else:
-            model_names.add(name)
-
-        params = entry.get("litellm_params")
-        if not isinstance(params, dict):
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    code="MISSING_LITELLM_PARAMS",
-                    message=f"model_list[{idx}].litellm_params must be a mapping.",
-                )
-            )
-            continue
-
-        model_ref = params.get("model")
-        raw_api_base = params.get("api_base")
-        api_base = raw_api_base if isinstance(raw_api_base, str) else ""
-        if raw_api_base is not None:
-            if not isinstance(raw_api_base, str):
-                issues.append(
-                    ValidationIssue(
-                        severity="error",
-                        code="INVALID_URL",
-                        message=f"model_list[{idx}].litellm_params.api_base must be a string.",
-                    )
-                )
-            else:
-                issues.extend(
-                    validate_http_url(
-                        api_base, field_name=f"model_list[{idx}].litellm_params.api_base"
-                    )
-                )
-
-        parsed_base = safe_parse_url(api_base)
-        is_magpie = (
-            parsed_base is not None
-            and safe_url_port(parsed_base) == DEFAULT_MAGPIE_PORT
-            and is_loopback_url(api_base)
         )
-        safe_base = sanitize_url_for_display(api_base) if api_base else "<unset>"
-        if not isinstance(model_ref, str) or not model_ref.strip():
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    code="MISSING_UPSTREAM_MODEL",
-                    message=f"model_list[{idx}].litellm_params.model is required.",
-                )
+        return None
+    name = entry.get("model_name")
+    valid_name: str | None = None
+    if not isinstance(name, str) or not name.strip():
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="MISSING_MODEL_NAME",
+                message=f"model_list[{idx}].model_name must be a non-empty string.",
             )
-        else:
-            if is_magpie and "/" not in model_ref:
-                issues.append(
-                    ValidationIssue(
-                        severity="warning",
-                        code="MISSING_OPENAI_PREFIX",
-                        message=(
-                            f"Model '{model_ref}' targets Magpie ({safe_base}) without 'openai/' "
-                            "prefix; OpenAI-compatible Magpie endpoints normally require "
-                            "'openai/<model_id>'."
-                        ),
-                    )
-                )
-            if isinstance(name, str) and "claude" in name.lower() and is_magpie:
-                issues.append(
-                    ValidationIssue(
-                        severity="warning",
-                        code="CLAUDE_NAME_SKIPS_CLASSIFIER",
-                        message=(
-                            f"model_name '{name}' contains 'claude' while targeting Magpie "
-                            f"({safe_base}). LiteLLM skips safeguards_classifier_model for "
-                            "models containing 'claude'; rename model_name (e.g. my-coding-model)."
-                        ),
-                    )
-                )
+        )
+    else:
+        valid_name = name
 
-    general = raw.get("general_settings")
+    params = entry.get("litellm_params")
+    if not isinstance(params, dict):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="MISSING_LITELLM_PARAMS",
+                message=f"model_list[{idx}].litellm_params must be a mapping.",
+            )
+        )
+        return valid_name
+
+    api_base = _validate_litellm_api_base(idx, params.get("api_base"), issues)
+    parsed_base = safe_parse_url(api_base)
+    is_magpie = (
+        parsed_base is not None
+        and safe_url_port(parsed_base) == DEFAULT_MAGPIE_PORT
+        and is_loopback_url(api_base)
+    )
+    safe_base = sanitize_url_for_display(api_base) if api_base else "<unset>"
+    model_ref = params.get("model")
+    if not isinstance(model_ref, str) or not model_ref.strip():
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="MISSING_UPSTREAM_MODEL",
+                message=f"model_list[{idx}].litellm_params.model is required.",
+            )
+        )
+        return valid_name
+
+    if is_magpie and "/" not in model_ref:
+        issues.append(
+            ValidationIssue(
+                severity="warning",
+                code="MISSING_OPENAI_PREFIX",
+                message=(
+                    f"Model '{model_ref}' targets Magpie ({safe_base}) without 'openai/' "
+                    "prefix; OpenAI-compatible Magpie endpoints normally require "
+                    "'openai/<model_id>'."
+                ),
+            )
+        )
+    if valid_name is not None and "claude" in valid_name.lower() and is_magpie:
+        issues.append(
+            ValidationIssue(
+                severity="warning",
+                code="CLAUDE_NAME_SKIPS_CLASSIFIER",
+                message=(
+                    f"model_name '{valid_name}' contains 'claude' while targeting Magpie "
+                    f"({safe_base}). LiteLLM skips safeguards_classifier_model for "
+                    "models containing 'claude'; rename model_name (e.g. my-coding-model)."
+                ),
+            )
+        )
+    return valid_name
+
+
+def _validate_litellm_general_settings(
+    general: object, model_names: set[str], issues: list[ValidationIssue]
+) -> None:
     if not isinstance(general, dict):
         issues.append(
             ValidationIssue(
@@ -601,7 +641,7 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
                 message="general_settings is required and must define safeguards_classifier_model.",
             )
         )
-        return issues
+        return
 
     classifier = general.get("safeguards_classifier_model")
     if not isinstance(classifier, str) or not classifier.strip():
@@ -649,26 +689,47 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
             )
         )
 
+
+def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
+    """Validate a LiteLLM config dict against Claude Auto Mode safeguard requirements."""
+    issues: list[ValidationIssue] = []
+
+    model_list = raw.get("model_list")
+    if not isinstance(model_list, list) or not model_list:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="MISSING_MODEL_LIST",
+                message="model_list must be a non-empty list of model entries.",
+            )
+        )
+        return issues
+
+    model_names: set[str] = set()
+    for idx, entry in enumerate(model_list):
+        name = _validate_litellm_model_entry(idx, entry, issues)
+        if name is not None:
+            model_names.add(name)
+
+    _validate_litellm_general_settings(raw.get("general_settings"), model_names, issues)
     return issues
 
 
 def _is_valid_port(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= 65535
+    return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= _MAX_PORT
 
 
-def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
-    """Validate a SidecarConfig instance."""
-    issues: list[ValidationIssue] = []
-
+def _validate_sidecar_enums_and_urls(cfg: SidecarConfig, issues: list[ValidationIssue]) -> None:
     if not _is_valid_port(cfg.port):
         issues.append(
             ValidationIssue(
                 severity="error",
                 code="INVALID_PORT",
-                message=f"server.port must be an integer between 1 and 65535, got {cfg.port!r}.",
+                message=(
+                    f"server.port must be an integer between 1 and {_MAX_PORT}, got {cfg.port!r}."
+                ),
             )
         )
-
     if cfg.classifier_protocol not in ("openai", "anthropic"):
         issues.append(
             ValidationIssue(
@@ -697,6 +758,10 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
     issues.extend(validate_http_url(cfg.upstream_base_url, field_name="upstream.base_url"))
     issues.extend(validate_http_url(cfg.classifier_base_url, field_name="classifier.base_url"))
 
+
+def _validate_sidecar_classifier_and_limits(
+    cfg: SidecarConfig, issues: list[ValidationIssue]
+) -> None:
     if (
         cfg.classifier_base_url
         and not is_loopback_url(cfg.classifier_base_url)
@@ -712,7 +777,6 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 ),
             )
         )
-
     if not cfg.classifier_model.strip():
         issues.append(
             ValidationIssue(
@@ -721,7 +785,6 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 message="classifier.model is required so tool calls can be evaluated.",
             )
         )
-
     if cfg.classifier_timeout_seconds <= 0:
         issues.append(
             ValidationIssue(
@@ -742,32 +805,24 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 ),
             )
         )
-
-    if cfg.tool_result_char_limit <= 0:
+    if (
+        cfg.tool_result_char_limit <= 0
+        or cfg.transcript_char_budget <= 0
+        or cfg.transcript_entry_char_limit <= 0
+    ):
         issues.append(
             ValidationIssue(
                 severity="error",
                 code="INVALID_TRANSCRIPT_LIMIT",
-                message="classifier.tool_result_char_limit must be greater than 0.",
-            )
-        )
-    if cfg.transcript_char_budget <= 0:
-        issues.append(
-            ValidationIssue(
-                severity="error",
-                code="INVALID_TRANSCRIPT_LIMIT",
-                message="classifier.transcript_char_budget must be greater than 0.",
-            )
-        )
-    if cfg.transcript_entry_char_limit <= 0:
-        issues.append(
-            ValidationIssue(
-                severity="error",
-                code="INVALID_TRANSCRIPT_LIMIT",
-                message="classifier.transcript_entry_char_limit must be greater than 0.",
+                message=(
+                    "classifier transcript limits (tool_result_char_limit, "
+                    "transcript_char_budget, transcript_entry_char_limit) must be > 0."
+                ),
             )
         )
 
+
+def _validate_sidecar_server_guards(cfg: SidecarConfig, issues: list[ValidationIssue]) -> None:
     if cfg.fail_mode == "unavailable":
         issues.append(
             ValidationIssue(
@@ -779,7 +834,6 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 ),
             )
         )
-
     if cfg.max_request_body_bytes <= 0:
         issues.append(
             ValidationIssue(
@@ -788,7 +842,6 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 message="server.max_request_body_bytes must be greater than 0.",
             )
         )
-
     if cfg.max_concurrent_requests <= 0:
         issues.append(
             ValidationIssue(
@@ -797,7 +850,6 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 message="server.max_concurrent_requests must be greater than 0.",
             )
         )
-
     if cfg.rate_limit_rpm < 0:
         issues.append(
             ValidationIssue(
@@ -806,7 +858,6 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 message="server.rate_limit_rpm must be >= 0 (0 disables RPM limiting).",
             )
         )
-
     if not cfg.master_key.strip():
         issues.append(
             ValidationIssue(
@@ -832,7 +883,6 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 ),
             )
         )
-
     if not is_loopback_host(cfg.host):
         issues.append(
             ValidationIssue(
@@ -850,6 +900,13 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
             )
         )
 
+
+def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
+    """Validate a SidecarConfig instance."""
+    issues: list[ValidationIssue] = []
+    _validate_sidecar_enums_and_urls(cfg, issues)
+    _validate_sidecar_classifier_and_limits(cfg, issues)
+    _validate_sidecar_server_guards(cfg, issues)
     return issues
 
 
@@ -861,7 +918,7 @@ def load_yaml_file(path: Path) -> dict[str, Any]:
     if loaded is None:
         return {}
     if not isinstance(loaded, dict):
-        raise ValueError(f"Expected YAML mapping in {expanded}, got {type(loaded).__name__}")
+        raise TypeError(f"Expected YAML mapping in {expanded}, got {type(loaded).__name__}")
     return loaded
 
 
@@ -927,12 +984,12 @@ def validate_engine_config(
                     ),
                 )
             )
-        if port_override is not None and not (1 <= port_override <= 65535):
+        if port_override is not None and not (1 <= port_override <= _MAX_PORT):
             issues.append(
                 ValidationIssue(
                     severity="error",
                     code="INVALID_PORT",
-                    message=f"Port must be between 1 and 65535, got {port_override}.",
+                    message=f"Port must be between 1 and {_MAX_PORT}, got {port_override}.",
                 )
             )
         return issues

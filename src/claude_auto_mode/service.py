@@ -50,6 +50,19 @@ class LaunchAgentStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class LaunchAgentOptions:
+    """Optional host/port, directory overrides, and install flags for LaunchAgent."""
+
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PROXY_PORT
+    agents_dir: Path = DEFAULT_LAUNCH_AGENTS_DIR
+    logs_dir: Path = DEFAULT_LOGS_DIR
+    load_now: bool = True
+    allow_missing_litellm_bin: bool = False
+    allow_unverified_runtime: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class LaunchAgentSpec:
     """Validated LaunchAgent specification shared by preview and install."""
 
@@ -141,18 +154,16 @@ def build_launch_agent_plist(
 
 
 def prepare_launch_agent_spec(
-    *,
     engine: EngineType,
     config_path: Path,
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PROXY_PORT,
-    logs_dir: Path = DEFAULT_LOGS_DIR,
-    allow_missing_litellm_bin: bool = False,
+    *,
+    options: LaunchAgentOptions | None = None,
 ) -> LaunchAgentSpec:
     """Validate config and build a complete LaunchAgentSpec for install or print-plist."""
+    opts = options or LaunchAgentOptions()
     expanded_cfg = config_path.expanduser()
     raw = load_yaml_file(expanded_cfg)
-    issues = validate_engine_config(engine, raw, host_override=host, port_override=port)
+    issues = validate_engine_config(engine, raw, host_override=opts.host, port_override=opts.port)
     errors = [issue for issue in issues if issue.severity == "error"]
     if errors:
         joined = "; ".join(f"{e.code}: {e.message}" for e in errors)
@@ -162,26 +173,26 @@ def prepare_launch_agent_spec(
     litellm_bin: str | None = None
     if engine == "litellm":
         litellm_bin = shutil.which("litellm")
-        if litellm_bin is None and allow_missing_litellm_bin:
+        if litellm_bin is None and opts.allow_missing_litellm_bin:
             litellm_bin = "litellm"
 
     cmd = resolve_engine_command(
         engine=engine,
         config_path=expanded_cfg,
-        host=host,
-        port=port,
+        host=opts.host,
+        port=opts.port,
         litellm_bin=litellm_bin,
     )
     plist_bytes = build_launch_agent_plist(
         program_arguments=cmd,
-        logs_dir=logs_dir,
+        logs_dir=opts.logs_dir,
         loopback_only=loopback_only,
     )
     return LaunchAgentSpec(
         engine=engine,
         config_path=expanded_cfg,
-        host=host,
-        port=port,
+        host=opts.host,
+        port=opts.port,
         loopback_only=loopback_only,
         program_arguments=cmd,
         plist_bytes=plist_bytes,
@@ -267,39 +278,40 @@ def _load_plist_with_rollback(
 
 
 def install_launch_agent(
-    *,
     engine: EngineType,
     config_path: Path,
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PROXY_PORT,
-    agents_dir: Path = DEFAULT_LAUNCH_AGENTS_DIR,
-    logs_dir: Path = DEFAULT_LOGS_DIR,
-    load_now: bool = True,
-    allow_unverified_runtime: bool = False,
+    *,
+    options: LaunchAgentOptions | None = None,
 ) -> Path:
     """Validate config/runtime, write plist atomically, and rollback if launchctl fails."""
     if sys.platform != "darwin":
         raise RuntimeError("macOS LaunchAgent management is only supported on Darwin/macOS.")
 
+    opts = options or LaunchAgentOptions()
     spec = prepare_launch_agent_spec(
         engine=engine,
         config_path=config_path,
-        host=host,
-        port=port,
-        logs_dir=logs_dir,
-        allow_missing_litellm_bin=False,
+        options=LaunchAgentOptions(
+            host=opts.host,
+            port=opts.port,
+            agents_dir=opts.agents_dir,
+            logs_dir=opts.logs_dir,
+            load_now=opts.load_now,
+            allow_missing_litellm_bin=False,
+            allow_unverified_runtime=opts.allow_unverified_runtime,
+        ),
     )
 
-    if engine == "litellm" and load_now:
+    if engine == "litellm" and opts.load_now:
         _verify_litellm_runtime_for_launch_agent(
             spec.program_arguments[0],
-            allow_unverified_runtime=allow_unverified_runtime,
+            allow_unverified_runtime=opts.allow_unverified_runtime,
         )
 
-    expanded_logs = logs_dir.expanduser()
+    expanded_logs = opts.logs_dir.expanduser()
     expanded_logs.mkdir(parents=True, exist_ok=True)
 
-    plist_file = launch_agent_plist_path(agents_dir=agents_dir)
+    plist_file = launch_agent_plist_path(agents_dir=opts.agents_dir)
     plist_file.parent.mkdir(parents=True, exist_ok=True)
     previous_bytes: bytes | None = None
     previous_mode = 0o644
@@ -310,7 +322,7 @@ def install_launch_agent(
     plist_file.write_bytes(spec.plist_bytes)
     plist_file.chmod(0o644)
 
-    if load_now:
+    if opts.load_now:
         _load_plist_with_rollback(
             plist_file,
             previous_bytes=previous_bytes,

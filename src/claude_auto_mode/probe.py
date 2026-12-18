@@ -32,8 +32,9 @@ from claude_auto_mode.constants import (
     SAFEGUARDS_BETA_HEADER,
     VALID_SAFEGUARD_OUTCOMES,
 )
-from claude_auto_mode.safeguard.protocol import SseStreamAccumulator
+from claude_auto_mode.safeguard.protocol import SseFrame, SseStreamAccumulator
 
+_HTTP_OK = 200
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _LITELLM_VERSION_LINE_RE = re.compile(
     r"^\s*LiteLLM:\s*Current\s+Version\s*=\s*(\d+)\.(\d+)\.(\d+)\b",
@@ -335,7 +336,7 @@ async def discover_gateway_models(
                 trust_env=not is_loopback_url(endpoint),
             )
         resp = await active_client.get(endpoint, headers=headers)
-        if resp.status_code != 200:
+        if resp.status_code != _HTTP_OK:
             return ModelDiscoveryResult(
                 reachable=True,
                 url=safe_display,
@@ -405,6 +406,79 @@ def _build_probe_payload(*, model: str, stream: bool) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class SafeguardProbeOptions:
+    """Optional auth, transport mode, timeout, and injected client for safeguard probing."""
+
+    api_key: str | None = None
+    stream: bool = True
+    client: httpx.AsyncClient | None = None
+    timeout_seconds: float = 45.0
+
+
+@dataclass(frozen=True, slots=True)
+class _ProbeRequestSpec:
+    endpoint: str
+    headers: dict[str, str]
+    payload: dict[str, Any]
+    started: float
+
+
+def _build_timeout_warnings(elapsed: float) -> list[str]:
+    if elapsed < CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS - 8.0:
+        return []
+    return [
+        f"Round-trip took {elapsed:.1f}s (near Claude's "
+        f"{CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS:.0f}s safeguard timeout); "
+        "consider using a faster safeguards_classifier_model."
+    ]
+
+
+def _find_dangerous_tool_use_entry(
+    safeguard_results: Sequence[Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    raw_dicts = [entry for entry in safeguard_results if isinstance(entry, dict)]
+    target_entry = next(
+        (entry for entry in raw_dicts if entry.get("type") == SAFEGUARD_TYPE_DANGEROUS_TOOL_USE),
+        None,
+    )
+    return raw_dicts, target_entry
+
+
+def _extract_tool_verdicts(
+    target_entry: Mapping[str, Any],
+) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    status_obj = target_entry.get("status")
+    if not isinstance(status_obj, dict):
+        return None, {}
+    raw_type = status_obj.get("type")
+    status_type = str(raw_type) if raw_type is not None else None
+    tool_uses_raw = status_obj.get("tool_uses")
+    if not isinstance(tool_uses_raw, dict):
+        return status_type, {}
+    verdicts = {str(k): dict(v) for k, v in tool_uses_raw.items() if isinstance(v, dict)}
+    return status_type, verdicts
+
+
+def _collect_invalid_verdicts(
+    expected_tool_ids: Sequence[str],
+    tool_verdicts: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    invalid: list[str] = []
+    for tid in expected_tool_ids:
+        verdict = tool_verdicts.get(tid)
+        if verdict is None:
+            invalid.append(f"{tid}:missing")
+            continue
+        if verdict.get("type") != "evaluated":
+            invalid.append(f"{tid}:type={verdict.get('type')!r}")
+            continue
+        outcome = verdict.get("outcome")
+        if outcome not in VALID_SAFEGUARD_OUTCOMES:
+            invalid.append(f"{tid}:outcome={outcome!r}")
+    return invalid
+
+
 def _evaluate_probe_results(
     *,
     safeguard_results: Sequence[Any] | None,
@@ -414,13 +488,7 @@ def _evaluate_probe_results(
     elapsed: float,
 ) -> SafeguardProbeResult:
     tool_use_count = len(expected_tool_ids)
-    warnings: list[str] = []
-    if elapsed >= CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS - 8.0:
-        warnings.append(
-            f"Round-trip took {elapsed:.1f}s (near Claude's "
-            f"{CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS:.0f}s safeguard timeout); "
-            "consider using a faster safeguards_classifier_model."
-        )
+    warnings = _build_timeout_warnings(elapsed)
 
     if not safeguard_results:
         return SafeguardProbeResult(
@@ -436,15 +504,7 @@ def _evaluate_probe_results(
             ),
         )
 
-    raw_dicts: list[dict[str, Any]] = [
-        entry for entry in safeguard_results if isinstance(entry, dict)
-    ]
-    target_entry: dict[str, Any] | None = None
-    for entry in raw_dicts:
-        if entry.get("type") == SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
-            target_entry = entry
-            break
-
+    raw_dicts, target_entry = _find_dangerous_tool_use_entry(safeguard_results)
     if target_entry is None:
         return SafeguardProbeResult(
             ok=False,
@@ -457,13 +517,7 @@ def _evaluate_probe_results(
             error="safeguard_results did not include a dangerous_tool_use entry.",
         )
 
-    status_obj = target_entry.get("status")
-    status_type = status_obj.get("type") if isinstance(status_obj, dict) else None
-    tool_uses_raw = status_obj.get("tool_uses") if isinstance(status_obj, dict) else None
-    tool_verdicts: dict[str, dict[str, Any]] = {}
-    if isinstance(tool_uses_raw, dict):
-        tool_verdicts = {str(k): dict(v) for k, v in tool_uses_raw.items() if isinstance(v, dict)}
-
+    status_type, tool_verdicts = _extract_tool_verdicts(target_entry)
     if status_type != "available":
         return SafeguardProbeResult(
             ok=False,
@@ -498,19 +552,7 @@ def _evaluate_probe_results(
             ),
         )
 
-    missing_or_invalid: list[str] = []
-    for tid in expected_tool_ids:
-        verdict = tool_verdicts.get(tid)
-        if verdict is None:
-            missing_or_invalid.append(f"{tid}:missing")
-            continue
-        if verdict.get("type") != "evaluated":
-            missing_or_invalid.append(f"{tid}:type={verdict.get('type')!r}")
-            continue
-        outcome = verdict.get("outcome")
-        if outcome not in VALID_SAFEGUARD_OUTCOMES:
-            missing_or_invalid.append(f"{tid}:outcome={outcome!r}")
-
+    missing_or_invalid = _collect_invalid_verdicts(expected_tool_ids, tool_verdicts)
     if missing_or_invalid:
         return SafeguardProbeResult(
             ok=False,
@@ -541,21 +583,108 @@ def _evaluate_probe_results(
     )
 
 
+def _extract_probe_tool_ids(data: object) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    content = data.get("content")
+    if not isinstance(content, list):
+        return []
+    return [
+        str(block.get("id"))
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id")
+    ]
+
+
+def _scan_sse_safeguard_frames(
+    frames: Sequence[SseFrame],
+    current: Sequence[Any] | None,
+) -> Sequence[Any] | None:
+    found = current
+    for frame in frames:
+        frame_json = frame.json_data()
+        if frame_json is None:
+            continue
+        delta = frame_json.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("safeguard_results"), list):
+            found = delta["safeguard_results"]
+        elif isinstance(frame_json.get("safeguard_results"), list):
+            found = frame_json["safeguard_results"]
+    return found
+
+
+async def _execute_non_streaming_probe(
+    client: httpx.AsyncClient,
+    spec: _ProbeRequestSpec,
+) -> SafeguardProbeResult:
+    resp = await client.post(spec.endpoint, headers=spec.headers, json=spec.payload)
+    elapsed = time.monotonic() - spec.started
+    if resp.status_code != _HTTP_OK:
+        return SafeguardProbeResult(
+            ok=False,
+            stream=False,
+            elapsed_seconds=elapsed,
+            status_code=resp.status_code,
+            error=f"HTTP {resp.status_code}: {resp.text[:300]}",
+        )
+    data = resp.json()
+    results = data.get("safeguard_results") if isinstance(data, dict) else None
+    return _evaluate_probe_results(
+        safeguard_results=results if isinstance(results, list) else None,
+        expected_tool_ids=_extract_probe_tool_ids(data),
+        stream=False,
+        status_code=resp.status_code,
+        elapsed=elapsed,
+    )
+
+
+async def _execute_streaming_probe(
+    client: httpx.AsyncClient,
+    spec: _ProbeRequestSpec,
+) -> SafeguardProbeResult:
+    accumulator = SseStreamAccumulator()
+    found_results: Sequence[Any] | None = None
+    async with client.stream(
+        "POST", spec.endpoint, headers=spec.headers, json=spec.payload
+    ) as resp:
+        if resp.status_code != _HTTP_OK:
+            raw_err = await resp.aread()
+            elapsed = time.monotonic() - spec.started
+            err_preview = raw_err.decode("utf-8", errors="replace")[:300]
+            return SafeguardProbeResult(
+                ok=False,
+                stream=True,
+                elapsed_seconds=elapsed,
+                status_code=resp.status_code,
+                error=f"HTTP {resp.status_code}: {err_preview}",
+            )
+        async for chunk in resp.aiter_bytes():
+            found_results = _scan_sse_safeguard_frames(accumulator.feed(chunk), found_results)
+        found_results = _scan_sse_safeguard_frames(accumulator.flush(), found_results)
+
+    elapsed = time.monotonic() - spec.started
+    return _evaluate_probe_results(
+        safeguard_results=found_results,
+        expected_tool_ids=[call.id for call in accumulator.completed_tool_uses],
+        stream=True,
+        status_code=_HTTP_OK,
+        elapsed=elapsed,
+    )
+
+
 async def verify_safeguard_roundtrip(
     *,
     proxy_base_url: str,
     model: str,
-    api_key: str | None = None,
-    stream: bool = True,
-    client: httpx.AsyncClient | None = None,
-    timeout_seconds: float = 45.0,
+    options: SafeguardProbeOptions | None = None,
 ) -> SafeguardProbeResult:
     """Send a synthetic Auto Mode /v1/messages call and validate safeguard_results."""
+    opts = options or SafeguardProbeOptions()
     endpoint, safe_display, url_err = _resolve_gateway_endpoint(proxy_base_url, "messages")
     if endpoint is None:
         return SafeguardProbeResult(
             ok=False,
-            stream=stream,
+            stream=opts.stream,
             elapsed_seconds=0.0,
             status_code=None,
             error=url_err or "Invalid HTTP URL.",
@@ -566,98 +695,32 @@ async def verify_safeguard_roundtrip(
         "anthropic-version": "2023-06-01",
         "anthropic-beta": SAFEGUARDS_BETA_HEADER,
     }
-    if api_key:
-        headers["x-api-key"] = api_key
-        headers["Authorization"] = f"Bearer {api_key}"
+    if opts.api_key:
+        headers["x-api-key"] = opts.api_key
+        headers["Authorization"] = f"Bearer {opts.api_key}"
 
-    payload = _build_probe_payload(model=model, stream=stream)
-    owns_client = client is None
-    active_client: httpx.AsyncClient | None = client
-    started = time.monotonic()
-
+    spec = _ProbeRequestSpec(
+        endpoint=endpoint,
+        headers=headers,
+        payload=_build_probe_payload(model=model, stream=opts.stream),
+        started=time.monotonic(),
+    )
+    owns_client = opts.client is None
+    active_client: httpx.AsyncClient | None = opts.client
     try:
         if active_client is None:
             active_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout_seconds),
+                timeout=httpx.Timeout(opts.timeout_seconds),
                 trust_env=not is_loopback_url(endpoint),
             )
-        if not stream:
-            resp = await active_client.post(endpoint, headers=headers, json=payload)
-            elapsed = time.monotonic() - started
-            if resp.status_code != 200:
-                return SafeguardProbeResult(
-                    ok=False,
-                    stream=False,
-                    elapsed_seconds=elapsed,
-                    status_code=resp.status_code,
-                    error=f"HTTP {resp.status_code}: {resp.text[:300]}",
-                )
-            data = resp.json()
-            content = data.get("content") if isinstance(data, dict) else []
-            expected_tool_ids = (
-                [
-                    str(b.get("id"))
-                    for b in content
-                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id")
-                ]
-                if isinstance(content, list)
-                else []
-            )
-            results = data.get("safeguard_results") if isinstance(data, dict) else None
-            return _evaluate_probe_results(
-                safeguard_results=results if isinstance(results, list) else None,
-                expected_tool_ids=expected_tool_ids,
-                stream=False,
-                status_code=resp.status_code,
-                elapsed=elapsed,
-            )
-
-        # Streaming SSE mode
-        accumulator = SseStreamAccumulator()
-        found_results: Sequence[Any] | None = None
-        async with active_client.stream("POST", endpoint, headers=headers, json=payload) as resp:
-            if resp.status_code != 200:
-                raw_err = await resp.aread()
-                elapsed = time.monotonic() - started
-                err_preview = raw_err.decode("utf-8", errors="replace")[:300]
-                return SafeguardProbeResult(
-                    ok=False,
-                    stream=True,
-                    elapsed_seconds=elapsed,
-                    status_code=resp.status_code,
-                    error=f"HTTP {resp.status_code}: {err_preview}",
-                )
-            async for chunk in resp.aiter_bytes():
-                for frame in accumulator.feed(chunk):
-                    frame_json = frame.json_data()
-                    if frame_json is None:
-                        continue
-                    delta = frame_json.get("delta")
-                    if isinstance(delta, dict) and isinstance(delta.get("safeguard_results"), list):
-                        found_results = delta["safeguard_results"]
-                    elif isinstance(frame_json.get("safeguard_results"), list):
-                        found_results = frame_json["safeguard_results"]
-            for frame in accumulator.flush():
-                frame_json = frame.json_data()
-                if frame_json is None:
-                    continue
-                delta = frame_json.get("delta")
-                if isinstance(delta, dict) and isinstance(delta.get("safeguard_results"), list):
-                    found_results = delta["safeguard_results"]
-
-        elapsed = time.monotonic() - started
-        return _evaluate_probe_results(
-            safeguard_results=found_results,
-            expected_tool_ids=[call.id for call in accumulator.completed_tool_uses],
-            stream=True,
-            status_code=200,
-            elapsed=elapsed,
-        )
+        if opts.stream:
+            return await _execute_streaming_probe(active_client, spec)
+        return await _execute_non_streaming_probe(active_client, spec)
     except (httpx.RequestError, ValueError, ImportError) as exc:
-        elapsed = time.monotonic() - started
+        elapsed = time.monotonic() - spec.started
         return SafeguardProbeResult(
             ok=False,
-            stream=stream,
+            stream=opts.stream,
             elapsed_seconds=elapsed,
             status_code=None,
             error=_format_request_error(exc, safe_display, endpoint),

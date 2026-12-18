@@ -12,6 +12,7 @@ import pytest
 
 from claude_auto_mode.config import SidecarConfig
 from claude_auto_mode.probe import (
+    SafeguardProbeOptions,
     assess_litellm_runtime,
     check_configured_proxy_reachability,
     check_litellm_a2a_runtime,
@@ -208,16 +209,12 @@ async def test_verify_safeguard_roundtrip_end_to_end_against_sidecar() -> None:
                 stream_res = await verify_safeguard_roundtrip(
                     proxy_base_url="http://sidecar",
                     model="my-coding-model",
-                    api_key="sk-probe",
-                    stream=True,
-                    client=client,
+                    options=SafeguardProbeOptions(api_key="sk-probe", stream=True, client=client),
                 )
                 json_res = await verify_safeguard_roundtrip(
                     proxy_base_url="http://sidecar",
                     model="my-coding-model",
-                    api_key="sk-probe",
-                    stream=False,
-                    client=client,
+                    options=SafeguardProbeOptions(api_key="sk-probe", stream=False, client=client),
                 )
 
     assert stream_res.ok is True
@@ -251,8 +248,7 @@ async def test_verify_probe_detects_unsupported_status() -> None:
         res = await verify_safeguard_roundtrip(
             proxy_base_url="http://127.0.0.1:4000",
             model="my-coding-model",
-            stream=False,
-            client=client,
+            options=SafeguardProbeOptions(stream=False, client=client),
         )
     assert res.ok is False
     assert res.safeguard_status == "unsupported"
@@ -280,8 +276,7 @@ async def test_verify_probe_hard_fails_when_no_tool_use_or_unavailable_verdict()
         res_no_tool = await verify_safeguard_roundtrip(
             proxy_base_url="http://127.0.0.1:4000",
             model="my-coding-model",
-            stream=False,
-            client=client,
+            options=SafeguardProbeOptions(stream=False, client=client),
         )
     assert res_no_tool.ok is False
     assert "without a tool_use" in (res_no_tool.error or "")
@@ -308,8 +303,7 @@ async def test_verify_probe_hard_fails_when_no_tool_use_or_unavailable_verdict()
         res_unavail = await verify_safeguard_roundtrip(
             proxy_base_url="http://127.0.0.1:4000",
             model="my-coding-model",
-            stream=False,
-            client=client,
+            options=SafeguardProbeOptions(stream=False, client=client),
         )
     assert res_unavail.ok is False
     assert "t1:type='unavailable'" in (res_unavail.error or "")

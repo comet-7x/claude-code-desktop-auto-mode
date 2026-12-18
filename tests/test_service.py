@@ -10,6 +10,7 @@ import pytest
 
 from claude_auto_mode.config import SidecarConfig, write_yaml_file
 from claude_auto_mode.service import (
+    LaunchAgentOptions,
     build_launch_agent_plist,
     install_launch_agent,
     launch_agent_plist_path,
@@ -103,9 +104,11 @@ def test_install_launch_agent_rejects_invalid_config(
         install_launch_agent(
             engine="sidecar",
             config_path=bad_cfg,
-            agents_dir=tmp_path / "agents",
-            logs_dir=tmp_path / "logs",
-            load_now=False,
+            options=LaunchAgentOptions(
+                agents_dir=tmp_path / "agents",
+                logs_dir=tmp_path / "logs",
+                load_now=False,
+            ),
         )
 
 
@@ -144,14 +147,14 @@ def test_install_launch_agent_rolls_back_previous_plist_and_rebootstraps(
     spec_preview = prepare_launch_agent_spec(
         engine="litellm",
         config_path=cfg_litellm,
-        allow_missing_litellm_bin=True,
+        options=LaunchAgentOptions(allow_missing_litellm_bin=True),
     )
     assert spec_preview.program_arguments[0] == "litellm"
     with pytest.raises(FileNotFoundError, match="Could not find 'litellm'"):
         prepare_launch_agent_spec(
             engine="litellm",
             config_path=cfg_litellm,
-            allow_missing_litellm_bin=False,
+            options=LaunchAgentOptions(allow_missing_litellm_bin=False),
         )
 
     agents_dir = tmp_path / "agents"
@@ -175,9 +178,11 @@ def test_install_launch_agent_rolls_back_previous_plist_and_rebootstraps(
         install_launch_agent(
             engine="sidecar",
             config_path=cfg,
-            agents_dir=agents_dir,
-            logs_dir=tmp_path / "logs",
-            load_now=True,
+            options=LaunchAgentOptions(
+                agents_dir=agents_dir,
+                logs_dir=tmp_path / "logs",
+                load_now=True,
+            ),
         )
 
     assert plist_file.read_bytes() == previous_bytes
@@ -234,9 +239,11 @@ def test_install_blocks_unverified_litellm_and_uninstall_checks_bootout(
         install_launch_agent(
             engine="litellm",
             config_path=cfg_litellm,
-            agents_dir=tmp_path / "agents",
-            logs_dir=tmp_path / "logs",
-            load_now=True,
+            options=LaunchAgentOptions(
+                agents_dir=tmp_path / "agents",
+                logs_dir=tmp_path / "logs",
+                load_now=True,
+            ),
         )
 
     monkeypatch.setattr(
@@ -246,10 +253,12 @@ def test_install_blocks_unverified_litellm_and_uninstall_checks_bootout(
     installed_plist = install_launch_agent(
         engine="litellm",
         config_path=cfg_litellm,
-        agents_dir=tmp_path / "agents",
-        logs_dir=tmp_path / "logs",
-        load_now=True,
-        allow_unverified_runtime=True,
+        options=LaunchAgentOptions(
+            agents_dir=tmp_path / "agents",
+            logs_dir=tmp_path / "logs",
+            load_now=True,
+            allow_unverified_runtime=True,
+        ),
     )
     assert installed_plist.exists()
 
@@ -299,7 +308,9 @@ def test_install_blocks_unverified_litellm_and_uninstall_checks_bootout(
         install_launch_agent(
             engine="sidecar",
             config_path=sidecar_cfg,
-            agents_dir=tmp_path / "agents",
-            logs_dir=tmp_path / "logs",
-            load_now=True,
+            options=LaunchAgentOptions(
+                agents_dir=tmp_path / "agents",
+                logs_dir=tmp_path / "logs",
+                load_now=True,
+            ),
         )

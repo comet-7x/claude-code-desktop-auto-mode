@@ -6,15 +6,17 @@ import asyncio
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TypeVar
 
 import typer
 import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from typer.core import TyperCommand
 
 from claude_auto_mode import __version__
 from claude_auto_mode.claude_inspector import (
@@ -25,6 +27,7 @@ from claude_auto_mode.claude_inspector import (
 )
 from claude_auto_mode.config import (
     EngineType,
+    LiteLLMConfigSpec,
     SidecarConfig,
     ValidationIssue,
     build_clean_subprocess_env,
@@ -57,6 +60,7 @@ from claude_auto_mode.constants import (
 from claude_auto_mode.probe import (
     LiteLLMRuntimeReport,
     ModelDiscoveryResult,
+    SafeguardProbeOptions,
     SafeguardProbeResult,
     assess_litellm_runtime,
     check_configured_proxy_reachability,
@@ -65,6 +69,7 @@ from claude_auto_mode.probe import (
 )
 from claude_auto_mode.safeguard.server import run_sidecar_server
 from claude_auto_mode.service import (
+    LaunchAgentOptions,
     get_launch_agent_status,
     install_launch_agent,
     prepare_launch_agent_spec,
@@ -94,7 +99,7 @@ console = Console()
 err_console = Console(stderr=True)
 
 
-def _version_callback(value: bool) -> None:
+def _version_callback(value: object) -> None:
     if value:
         console.print(f"claude-auto-mode {__version__}")
         raise typer.Exit()
@@ -102,6 +107,7 @@ def _version_callback(value: bool) -> None:
 
 @app.callback()
 def main(
+    *,
     version: Annotated[
         bool,
         typer.Option(
@@ -114,6 +120,43 @@ def main(
     ] = False,
 ) -> None:
     """Claude Desktop / Code Auto Mode Safeguard Gateway Toolkit."""
+
+
+_OptionsT = TypeVar("_OptionsT")
+
+
+def _register_options_command(
+    target_app: typer.Typer,
+    *,
+    command_name: str,
+    options_cls: type[_OptionsT],
+    handler: Callable[[_OptionsT], None],
+) -> None:
+    helper = typer.Typer(add_completion=False, pretty_exceptions_short=True)
+    helper.command()(options_cls)
+    built = typer.main.get_command(helper)
+    factory = built.callback
+    if factory is None:
+        raise RuntimeError(f"Failed to compile CLI options for {options_cls.__name__}")
+    help_text = (handler.__doc__ or "").strip() or None
+
+    def _invoke_with_options(**kwargs: object) -> None:
+        opts = factory(**kwargs)
+        handler(opts)
+
+    class _BoundCommand(TyperCommand):
+        def __init__(self, name: str | None = None, **_ignored: object) -> None:
+            super().__init__(
+                name=name or command_name,
+                params=built.params,
+                callback=_invoke_with_options,
+                help=help_text,
+                rich_markup_mode=target_app.rich_markup_mode,
+            )
+
+    @target_app.command(command_name, cls=_BoundCommand)
+    def _placeholder() -> None:
+        pass
 
 
 def _detect_default_engine(explicit: EngineType | None) -> EngineType:
@@ -321,13 +364,15 @@ def _build_init_payload(
             inputs.upstream_model
         )
         payload = build_litellm_config(
-            coding_model_name=inputs.coding_name,
-            upstream_coding_model_id=inputs.upstream_model,
-            magpie_openai_base_url=openai_base,
-            magpie_api_key=inputs.magpie_key,
-            master_key=inputs.master_key,
-            classifier_model_name=inputs.coding_name if same_model else "safeguard-classifier",
-            upstream_classifier_model_id=inputs.classifier_model,
+            LiteLLMConfigSpec(
+                coding_model_name=inputs.coding_name,
+                upstream_coding_model_id=inputs.upstream_model,
+                magpie_openai_base_url=openai_base,
+                magpie_api_key=inputs.magpie_key,
+                master_key=inputs.master_key,
+                classifier_model_name=inputs.coding_name if same_model else "safeguard-classifier",
+                upstream_classifier_model_id=inputs.classifier_model,
+            )
         )
         return payload, validate_litellm_config(payload)
 
@@ -347,48 +392,54 @@ def _build_init_payload(
     return sidecar_cfg.to_dict(), validate_sidecar_config(sidecar_cfg)
 
 
-@app.command()
-def init(
+@dataclass(kw_only=True)
+class _InitCliOptions:
     engine: Annotated[
         EngineType,
         typer.Option("--engine", "-e", help="Gateway engine: litellm (recommended) or sidecar."),
-    ] = "litellm",
+    ] = "litellm"
     magpie_url: Annotated[
         str,
         typer.Option("--magpie-url", help="Magpie base URL (without or with /v1)."),
-    ] = DEFAULT_MAGPIE_BASE_URL,
+    ] = DEFAULT_MAGPIE_BASE_URL
     magpie_key: Annotated[
         str | None,
         typer.Option("--magpie-key", help="Magpie API key (or env placeholder)."),
-    ] = None,
+    ] = None
     upstream_model: Annotated[
         str | None,
         typer.Option("--upstream-model", "-m", help="Upstream Magpie model ID for coding."),
-    ] = None,
+    ] = None
     classifier_model: Annotated[
         str | None,
         typer.Option("--classifier-model", help="Upstream Magpie model ID for safeguard checks."),
-    ] = None,
+    ] = None
     coding_name: Annotated[
         str,
         typer.Option("--coding-name", help="Exposed model_name in LiteLLM or sidecar alias."),
-    ] = "my-coding-model",
+    ] = "my-coding-model"
     master_key: Annotated[
         str | None,
         typer.Option("--master-key", help="Local proxy key (auto-generated when omitted)."),
-    ] = None,
+    ] = None
     config_path: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Destination YAML config path."),
-    ] = None,
+    ] = None
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Skip interactive prompts and use flags/defaults."),
-    ] = False,
-) -> None:
+    ] = False
+
+
+def _run_init(cli_opts: _InitCliOptions) -> None:
     """Generate a validated LiteLLM or Sidecar configuration wired to Magpie."""
-    dest = config_path.expanduser() if config_path is not None else default_config_path(engine)
-    base_no_v1 = magpie_url.strip().rstrip("/").removesuffix("/v1")
+    dest = (
+        cli_opts.config_path.expanduser()
+        if cli_opts.config_path is not None
+        else default_config_path(cli_opts.engine)
+    )
+    base_no_v1 = cli_opts.magpie_url.strip().rstrip("/").removesuffix("/v1")
     url_issues = validate_http_url(base_no_v1, field_name="--magpie-url")
     if url_issues:
         for issue in url_issues:
@@ -396,18 +447,18 @@ def init(
         raise typer.Exit(code=1)
 
     opts = _InitOptions(
-        engine=engine,
+        engine=cli_opts.engine,
         base_no_v1=base_no_v1,
-        magpie_key=magpie_key,
-        upstream_model=upstream_model,
-        classifier_model=classifier_model,
-        coding_name=coding_name,
-        master_key=master_key,
-        yes=yes,
+        magpie_key=cli_opts.magpie_key,
+        upstream_model=cli_opts.upstream_model,
+        classifier_model=cli_opts.classifier_model,
+        coding_name=cli_opts.coding_name,
+        master_key=cli_opts.master_key,
+        yes=cli_opts.yes,
     )
-    discovered = _discover_magpie_models(base_no_v1, magpie_key, yes=yes)
+    discovered = _discover_magpie_models(base_no_v1, cli_opts.magpie_key, yes=cli_opts.yes)
     inputs = _resolve_init_inputs(opts, discovered)
-    payload, issues = _build_init_payload(engine, base_no_v1, inputs)
+    payload, issues = _build_init_payload(cli_opts.engine, base_no_v1, inputs)
 
     errors = [issue for issue in issues if issue.severity == "error"]
     if errors:
@@ -417,7 +468,7 @@ def init(
 
     written = write_yaml_file(dest, payload)
     console.print(f"\n[bold green]Config written:[/bold green] {written} (mode 0600)")
-    console.print(f"[bold]Engine:[/bold] {engine}")
+    console.print(f"[bold]Engine:[/bold] {cli_opts.engine}")
     console.print(f"[bold]Local master_key:[/bold] {inputs.master_key}")
     console.print(
         "[dim]Save this master_key into Claude Desktop -> Configure Third-Party Inference.[/dim]"
@@ -427,9 +478,9 @@ def init(
         console.print(f"[yellow][{issue.severity.upper()}] {issue.code}: {issue.message}[/yellow]")
 
     next_cmd = (
-        f"cam start --engine {engine} --config {written}"
-        if dest != default_config_path(engine)
-        else f"cam start --engine {engine}"
+        f"cam start --engine {cli_opts.engine} --config {written}"
+        if dest != default_config_path(cli_opts.engine)
+        else f"cam start --engine {cli_opts.engine}"
     )
     console.print(
         Panel.fit(
@@ -437,11 +488,14 @@ def init(
             f"2. In Claude Desktop: Developer -> Configure Third-Party Inference...\n"
             f"   Gateway URL: [cyan]{DEFAULT_PROXY_URL}[/cyan]\n"
             f"   Server-side Auto mode checks: [green]true[/green]\n"
-            f"3. Run diagnostics: [cyan]cam doctor --engine {engine}[/cyan]\n"
+            f"3. Run diagnostics: [cyan]cam doctor --engine {cli_opts.engine}[/cyan]\n"
             f"4. Verify safeguard_results: [cyan]cam verify --model {inputs.coding_name}[/cyan]",
             title="Next Steps",
         )
     )
+
+
+_register_options_command(app, command_name="init", options_cls=_InitCliOptions, handler=_run_init)
 
 
 @app.command()
@@ -1021,40 +1075,42 @@ def doctor(
         raise typer.Exit(code=1)
 
 
-@app.command()
-def verify(
+@dataclass(kw_only=True)
+class _VerifyCliOptions:
     model: Annotated[
         str | None,
         typer.Option("--model", "-m", help="Model name exposed by the proxy."),
-    ] = None,
+    ] = None
     proxy_url: Annotated[
         str,
         typer.Option("--url", help="Proxy base URL."),
-    ] = DEFAULT_PROXY_URL,
+    ] = DEFAULT_PROXY_URL
     api_key: Annotated[
         str | None,
         typer.Option("--api-key", help="Proxy master_key / Bearer token."),
-    ] = None,
+    ] = None
     engine: Annotated[
         EngineType | None,
         typer.Option("--engine", "-e", help="Read defaults from litellm or sidecar config."),
-    ] = None,
+    ] = None
     config_path: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Config path to infer api_key/model from."),
-    ] = None,
+    ] = None
     stream: Annotated[
         bool,
         typer.Option("--stream/--no-stream", help="Test streaming SSE (default) or JSON mode."),
-    ] = True,
+    ] = True
     both: Annotated[
         bool,
         typer.Option("--both", help="Verify both streaming SSE and non-streaming JSON responses."),
-    ] = False,
-) -> None:
+    ] = False
+
+
+def _run_verify(opts: _VerifyCliOptions) -> None:
     """Run a live synthetic /v1/messages probe to verify safeguard_results delivery."""
-    chosen_engine, target_cfg = _resolve_engine_and_config(engine, config_path)
-    if config_path is not None and not target_cfg.exists():
+    chosen_engine, target_cfg = _resolve_engine_and_config(opts.engine, opts.config_path)
+    if opts.config_path is not None and not target_cfg.exists():
         err_console.print(f"[red]Config file not found:[/red] {target_cfg}")
         raise typer.Exit(code=1)
     try:
@@ -1062,19 +1118,18 @@ def verify(
     except Exception as exc:
         err_console.print(f"[red]Invalid config {target_cfg}:[/red] {exc}")
         raise typer.Exit(code=1) from exc
-    resolved_key = api_key or cfg_key
-    resolved_model = model or cfg_model or "my-coding-model"
+    resolved_key = opts.api_key or cfg_key
+    resolved_model = opts.model or cfg_model or "my-coding-model"
 
-    modes = [True, False] if both else [stream]
+    modes = [True, False] if opts.both else [opts.stream]
     all_ok = True
 
     async def _run_all() -> list[SafeguardProbeResult]:
         return [
             await verify_safeguard_roundtrip(
-                proxy_base_url=proxy_url,
+                proxy_base_url=opts.proxy_url,
                 model=resolved_model,
-                api_key=resolved_key,
-                stream=mode,
+                options=SafeguardProbeOptions(api_key=resolved_key, stream=mode),
             )
             for mode in modes
         ]
@@ -1100,6 +1155,11 @@ def verify(
 
     if not all_ok:
         raise typer.Exit(code=1)
+
+
+_register_options_command(
+    app, command_name="verify", options_cls=_VerifyCliOptions, handler=_run_verify
+)
 
 
 @app.command("claude-config")
@@ -1178,9 +1238,11 @@ def service_print_plist(
         spec = prepare_launch_agent_spec(
             engine=chosen_engine,
             config_path=target,
-            host=host,
-            port=port,
-            allow_missing_litellm_bin=True,
+            options=LaunchAgentOptions(
+                host=host,
+                port=port,
+                allow_missing_litellm_bin=True,
+            ),
         )
     except Exception as exc:
         err_console.print(f"[red]Invalid LaunchAgent configuration:[/red] {exc}")
@@ -1188,26 +1250,28 @@ def service_print_plist(
     typer.echo(spec.plist_bytes.decode("utf-8"))
 
 
-@service_app.command("install")
-def service_install(
-    engine: Annotated[EngineType | None, typer.Option("--engine", "-e")] = None,
-    config_path: Annotated[Path | None, typer.Option("--config", "-c")] = None,
-    host: Annotated[str, typer.Option("--host")] = DEFAULT_HOST,
-    port: Annotated[int, typer.Option("--port")] = DEFAULT_PROXY_PORT,
+@dataclass(kw_only=True)
+class _ServiceInstallCliOptions:
+    engine: Annotated[EngineType | None, typer.Option("--engine", "-e")] = None
+    config_path: Annotated[Path | None, typer.Option("--config", "-c")] = None
+    host: Annotated[str, typer.Option("--host")] = DEFAULT_HOST
+    port: Annotated[int, typer.Option("--port")] = DEFAULT_PROXY_PORT
     no_load: Annotated[
         bool,
         typer.Option("--no-load", help="Write plist only without launchctl."),
-    ] = False,
+    ] = False
     allow_unverified_runtime: Annotated[
         bool,
         typer.Option(
             "--allow-unverified-runtime",
             help="Install LaunchAgent even when LiteLLM a2a-sdk support cannot be probed.",
         ),
-    ] = False,
-) -> None:
+    ] = False
+
+
+def _run_service_install(opts: _ServiceInstallCliOptions) -> None:
     """Install and start the macOS LaunchAgent background service."""
-    chosen_engine, target = _resolve_engine_and_config(engine, config_path)
+    chosen_engine, target = _resolve_engine_and_config(opts.engine, opts.config_path)
     if not target.exists():
         err_console.print(f"[red]Config file not found:[/red] {target}")
         raise typer.Exit(code=1)
@@ -1215,16 +1279,26 @@ def service_install(
         plist_file = install_launch_agent(
             engine=chosen_engine,
             config_path=target,
-            host=host,
-            port=port,
-            load_now=not no_load,
-            allow_unverified_runtime=allow_unverified_runtime,
+            options=LaunchAgentOptions(
+                host=opts.host,
+                port=opts.port,
+                load_now=not opts.no_load,
+                allow_unverified_runtime=opts.allow_unverified_runtime,
+            ),
         )
     except Exception as exc:
         err_console.print(f"[red]Failed to install LaunchAgent:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
     console.print(f"[green]Installed LaunchAgent:[/green] {plist_file}")
+
+
+_register_options_command(
+    service_app,
+    command_name="install",
+    options_cls=_ServiceInstallCliOptions,
+    handler=_run_service_install,
+)
 
 
 @service_app.command("uninstall")

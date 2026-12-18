@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
 
 from claude_auto_mode.safeguard.protocol import ToolUseCall, ToolVerdict
 
@@ -150,7 +149,7 @@ def _normalize_tool_name(name: str) -> str:
     return lower
 
 
-def _extract_candidate_text(input_data: Any) -> str:
+def _extract_candidate_text(input_data: object) -> str:
     raw = ""
     if isinstance(input_data, str):
         raw = input_data

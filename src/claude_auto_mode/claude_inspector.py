@@ -207,7 +207,7 @@ def fix_claude_code_settings(
         raise ValueError(f"Could not parse {expanded} as JSON: {exc}") from exc
 
     if not isinstance(raw, dict):
-        raise ValueError(f"{expanded} must contain a JSON object.")
+        raise TypeError(f"{expanded} must contain a JSON object.")
 
     stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     backup_path = expanded.with_name(f"{expanded.name}.bak.{stamp}")
@@ -232,7 +232,7 @@ def fix_claude_code_settings(
     return backup_path
 
 
-def _find_key_recursive(obj: Any, target_keys: tuple[str, ...]) -> Any:
+def _find_key_recursive(obj: object, target_keys: tuple[str, ...]) -> object:
     if isinstance(obj, dict):
         for key in target_keys:
             if key in obj and obj[key] is not None:
@@ -259,6 +259,94 @@ def _is_safe_profile_id(profile_id: str) -> bool:
     )
 
 
+def _read_managed_plist(
+    managed_plist: Path,
+    notes: list[str],
+    parse_errors: list[str],
+) -> tuple[bool, bool | None]:
+    if not managed_plist.exists():
+        return False, None
+    managed_checks: bool | None = None
+    try:
+        with managed_plist.open("rb") as fp:
+            plist_data = plistlib.load(fp)
+        if isinstance(plist_data, dict) and CLAUDE_DESKTOP_SERVER_CHECKS_KEY in plist_data:
+            managed_checks = bool(plist_data[CLAUDE_DESKTOP_SERVER_CHECKS_KEY])
+        notes.append(
+            f"Managed MDM plist detected at {managed_plist}; MDM overrides local 3P profiles."
+        )
+    except (OSError, plistlib.InvalidFileException) as exc:
+        parse_errors.append(
+            f"Managed MDM plist exists at {managed_plist} but could not be read: {exc}"
+        )
+    return True, managed_checks
+
+
+def _resolve_active_profile_id(meta_path: Path, parse_errors: list[str]) -> str | None:
+    if not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        parse_errors.append(f"Could not parse {meta_path.name}: {exc}")
+        return None
+    if not isinstance(meta, dict):
+        return None
+    candidate = meta.get("activeConfigId") or meta.get("activeId") or meta.get("active")
+    if not isinstance(candidate, str) or not candidate.strip():
+        return None
+    cleaned_id = candidate.strip()
+    if not _is_safe_profile_id(cleaned_id):
+        parse_errors.append(f"Invalid active profile id {cleaned_id!r} in {meta_path.name}")
+        return None
+    return cleaned_id
+
+
+def _select_profile_path(
+    expanded_dir: Path,
+    active_id: str | None,
+    notes: list[str],
+    parse_errors: list[str],
+) -> Path | None:
+    if active_id is not None:
+        candidate_path = expanded_dir / f"{active_id}.json"
+        if candidate_path.exists():
+            return candidate_path
+        parse_errors.append(f"Active 3P profile '{active_id}.json' in _meta.json was not found.")
+        return None
+
+    json_files = sorted(p for p in expanded_dir.glob("*.json") if p.name != "_meta.json")
+    if not json_files:
+        return None
+    profile_path = json_files[0]
+    if len(json_files) > 1:
+        notes.append(
+            f"Multiple 3P profiles found in {expanded_dir}; inspecting {profile_path.name}."
+        )
+    return profile_path
+
+
+def _read_profile_settings(
+    profile_path: Path | None,
+    parse_errors: list[str],
+) -> tuple[str | None, bool | None]:
+    if profile_path is None:
+        return None, None
+    gateway_url: str | None = None
+    server_checks: bool | None = None
+    try:
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        raw_url = _find_key_recursive(profile, _GATEWAY_URL_KEYS)
+        if isinstance(raw_url, str) and raw_url.strip():
+            gateway_url = raw_url.strip()
+        raw_checks = _find_key_recursive(profile, (CLAUDE_DESKTOP_SERVER_CHECKS_KEY,))
+        if isinstance(raw_checks, bool):
+            server_checks = raw_checks
+    except (OSError, json.JSONDecodeError) as exc:
+        parse_errors.append(f"Could not read 3P profile {profile_path.name}: {exc}")
+    return gateway_url, server_checks
+
+
 def inspect_claude_desktop_3p(
     config_dir: Path = DEFAULT_CLAUDE_3P_DIR,
     *,
@@ -267,22 +355,7 @@ def inspect_claude_desktop_3p(
     """Inspect macOS Claude Desktop Third-Party Inference configuration safely (read-only)."""
     notes: list[str] = []
     parse_errors: list[str] = []
-    managed_present = managed_plist.exists()
-    managed_checks: bool | None = None
-
-    if managed_present:
-        try:
-            with managed_plist.open("rb") as fp:
-                plist_data = plistlib.load(fp)
-            if isinstance(plist_data, dict) and CLAUDE_DESKTOP_SERVER_CHECKS_KEY in plist_data:
-                managed_checks = bool(plist_data[CLAUDE_DESKTOP_SERVER_CHECKS_KEY])
-            notes.append(
-                f"Managed MDM plist detected at {managed_plist}; MDM overrides local 3P profiles."
-            )
-        except (OSError, plistlib.InvalidFileException) as exc:
-            parse_errors.append(
-                f"Managed MDM plist exists at {managed_plist} but could not be read: {exc}"
-            )
+    managed_present, managed_checks = _read_managed_plist(managed_plist, notes, parse_errors)
 
     expanded_dir = config_dir.expanduser()
     if not expanded_dir.exists():
@@ -295,56 +368,9 @@ def inspect_claude_desktop_3p(
             notes=notes,
         )
 
-    active_id: str | None = None
-    meta_path = expanded_dir / "_meta.json"
-    if meta_path.exists():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(meta, dict):
-                candidate = meta.get("activeConfigId") or meta.get("activeId") or meta.get("active")
-                if isinstance(candidate, str) and candidate.strip():
-                    cleaned_id = candidate.strip()
-                    if _is_safe_profile_id(cleaned_id):
-                        active_id = cleaned_id
-                    else:
-                        parse_errors.append(
-                            f"Invalid active profile id {cleaned_id!r} in {meta_path.name}"
-                        )
-        except (OSError, json.JSONDecodeError) as exc:
-            parse_errors.append(f"Could not parse {meta_path.name}: {exc}")
-
-    profile_path: Path | None = None
-    if active_id is not None:
-        candidate_path = expanded_dir / f"{active_id}.json"
-        if candidate_path.exists():
-            profile_path = candidate_path
-        else:
-            parse_errors.append(
-                f"Active 3P profile '{active_id}.json' in {meta_path.name} was not found."
-            )
-
-    if profile_path is None and active_id is None:
-        json_files = sorted(p for p in expanded_dir.glob("*.json") if p.name != "_meta.json")
-        if json_files:
-            profile_path = json_files[0]
-            if len(json_files) > 1:
-                notes.append(
-                    f"Multiple 3P profiles found in {expanded_dir}; inspecting {profile_path.name}."
-                )
-
-    gateway_url: str | None = None
-    server_checks: bool | None = None
-    if profile_path is not None:
-        try:
-            profile = json.loads(profile_path.read_text(encoding="utf-8"))
-            raw_url = _find_key_recursive(profile, _GATEWAY_URL_KEYS)
-            if isinstance(raw_url, str) and raw_url.strip():
-                gateway_url = raw_url.strip()
-            raw_checks = _find_key_recursive(profile, (CLAUDE_DESKTOP_SERVER_CHECKS_KEY,))
-            if isinstance(raw_checks, bool):
-                server_checks = raw_checks
-        except (OSError, json.JSONDecodeError) as exc:
-            parse_errors.append(f"Could not read 3P profile {profile_path.name}: {exc}")
+    active_id = _resolve_active_profile_id(expanded_dir / "_meta.json", parse_errors)
+    profile_path = _select_profile_path(expanded_dir, active_id, notes, parse_errors)
+    gateway_url, server_checks = _read_profile_settings(profile_path, parse_errors)
 
     return ClaudeDesktop3pReport(
         config_dir=expanded_dir,

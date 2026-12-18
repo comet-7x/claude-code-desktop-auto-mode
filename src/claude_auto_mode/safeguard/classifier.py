@@ -64,6 +64,9 @@ Respond ONLY with a valid JSON object matching this exact schema (no prose outsi
 """
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
+_TRUNCATION_SUFFIX = "...[truncated]"
+_MIN_TRUNCATION_LIMIT = len(_TRUNCATION_SUFFIX) + 2
+_TRUNCATE_KEEP_OFFSET = len(_TRUNCATION_SUFFIX) + 1
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -71,12 +74,12 @@ def _truncate_text(text: str, limit: int) -> str:
         return ""
     if len(text) <= limit:
         return text
-    if limit <= 16:
+    if limit <= _MIN_TRUNCATION_LIMIT:
         return text[:limit]
-    return f"{text[: limit - 15]}...[truncated]"
+    return f"{text[: limit - _TRUNCATE_KEEP_OFFSET]}{_TRUNCATION_SUFFIX}"
 
 
-def _render_block(block: Any, *, tool_result_char_limit: int) -> str:
+def _render_block(block: object, *, tool_result_char_limit: int) -> str:
     if isinstance(block, str):
         return block
     if not isinstance(block, dict):
@@ -252,7 +255,16 @@ class SafeguardClassifier:
             llm_verdicts = {
                 c.id: self._fallback_single_verdict(c.id, reason="timeout") for c in remaining_calls
             }
-        except Exception as exc:
+        except (
+            httpx.HTTPError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+        ) as exc:
             logger.warning("Safeguard classifier failed: %s", exc)
             llm_verdicts = {
                 c.id: self._fallback_single_verdict(c.id, reason="classifier_error")

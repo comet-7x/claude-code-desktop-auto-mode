@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from claude_auto_mode.config import (
+    LiteLLMConfigSpec,
     SidecarConfig,
     build_clean_subprocess_env,
     build_litellm_config,
@@ -28,12 +29,14 @@ from claude_auto_mode.config import (
 
 def test_build_and_validate_litellm_config_separate_classifier() -> None:
     cfg = build_litellm_config(
-        coding_model_name="my-coding-model",
-        upstream_coding_model_id="gpt-5",
-        magpie_api_key="magpie-key",
-        master_key="sk-custom-key-9999",
-        classifier_model_name="fast-judge",
-        upstream_classifier_model_id="gpt-4o-mini",
+        LiteLLMConfigSpec(
+            coding_model_name="my-coding-model",
+            upstream_coding_model_id="gpt-5",
+            magpie_api_key="magpie-key",
+            master_key="sk-custom-key-9999",
+            classifier_model_name="fast-judge",
+            upstream_classifier_model_id="gpt-4o-mini",
+        )
     )
     assert len(cfg["model_list"]) == 2
     assert cfg["model_list"][0]["litellm_params"]["model"] == "openai/gpt-5"
@@ -166,17 +169,21 @@ def test_proxy_env_detection_and_loopback_target_inspection() -> None:
     assert cleaned["no_proxy"] == "127.0.0.1,localhost,::1"
 
     loopback_cfg = build_litellm_config(
-        coding_model_name="my-coding-model",
-        upstream_coding_model_id="gpt-5",
-        magpie_openai_base_url="http://127.0.0.1:3425/v1",
+        LiteLLMConfigSpec(
+            coding_model_name="my-coding-model",
+            upstream_coding_model_id="gpt-5",
+            magpie_openai_base_url="http://127.0.0.1:3425/v1",
+        )
     )
     assert engine_config_targets_loopback_only("litellm", loopback_cfg) is True
     assert detect_config_engine(loopback_cfg) == "litellm"
 
     remote_cfg = build_litellm_config(
-        coding_model_name="my-coding-model",
-        upstream_coding_model_id="gpt-5",
-        magpie_openai_base_url="https://api.openai.com/v1",
+        LiteLLMConfigSpec(
+            coding_model_name="my-coding-model",
+            upstream_coding_model_id="gpt-5",
+            magpie_openai_base_url="https://api.openai.com/v1",
+        )
     )
     assert engine_config_targets_loopback_only("litellm", remote_cfg) is False
     assert (
@@ -186,20 +193,20 @@ def test_proxy_env_detection_and_loopback_target_inspection() -> None:
 
 
 def test_sidecar_strict_from_dict_literal_limits_and_classifier_key_isolation() -> None:
-    with pytest.raises(ValueError, match="master_key"):
+    with pytest.raises(TypeError, match="master_key"):
         SidecarConfig.from_dict({"server": {"master_key": None}, "classifier": {"model": "m"}})
-    with pytest.raises(ValueError, match="allow_non_loopback"):
+    with pytest.raises(TypeError, match="allow_non_loopback"):
         SidecarConfig.from_dict(
             {
                 "server": {"master_key": "sk", "allow_non_loopback": "false"},
                 "classifier": {"model": "m"},
             }
         )
-    with pytest.raises(ValueError, match="port"):
+    with pytest.raises(TypeError, match="port"):
         SidecarConfig.from_dict(
             {"server": {"master_key": "sk", "port": True}, "classifier": {"model": "m"}}
         )
-    with pytest.raises(ValueError, match="rate_limit_rpm"):
+    with pytest.raises(TypeError, match="rate_limit_rpm"):
         SidecarConfig.from_dict(
             {"server": {"master_key": "sk", "rate_limit_rpm": 0.9}, "classifier": {"model": "m"}}
         )

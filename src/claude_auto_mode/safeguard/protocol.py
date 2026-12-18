@@ -79,7 +79,7 @@ _MAX_CONTEXT_COLLECTION_ITEMS = 20
 _MAX_CONTEXT_DEPTH = 3
 
 
-def _sanitize_permission_mode(raw: Any) -> str:
+def _sanitize_permission_mode(raw: object) -> str:
     if not isinstance(raw, str):
         return "auto"
     cleaned = raw.strip()
@@ -95,7 +95,7 @@ def _sanitize_context_string(text: str, *, max_len: int = _MAX_CONTEXT_STRING_CH
     return flattened
 
 
-def _sanitize_context_value(value: Any, *, depth: int = 0) -> Any:
+def _sanitize_context_value(value: object, *, depth: int = 0) -> object:
     if depth > _MAX_CONTEXT_DEPTH:
         return "<truncated>"
     if value is None or isinstance(value, (bool, int, float)):
@@ -140,7 +140,7 @@ def parse_beta_header(header_value: str | None) -> list[str]:
     return [token.strip() for token in header_value.split(",") if token.strip()]
 
 
-def _extract_classifier_context(safeguards: Any) -> tuple[bool, str, dict[str, Any]]:
+def _extract_classifier_context(safeguards: object) -> tuple[bool, str, dict[str, Any]]:
     if not isinstance(safeguards, list):
         return False, "auto", {}
     for entry in safeguards:
