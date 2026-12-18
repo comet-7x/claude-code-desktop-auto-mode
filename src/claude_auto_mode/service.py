@@ -212,6 +212,60 @@ def _run_launchctl(args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _verify_litellm_runtime_for_launch_agent(
+    executable: str,
+    *,
+    allow_unverified_runtime: bool,
+) -> None:
+    rt = assess_litellm_runtime(executable)
+    if not rt.status.meets_minimum:
+        raise RuntimeError(
+            rt.status.error
+            or f"litellm {rt.status.version_text} is below minimum required version 1.107.0."
+        )
+    if rt.a2a_ok is False:
+        raise RuntimeError(
+            f"LiteLLM {rt.status.version_text} failed card_resolver check (missing a2a-sdk "
+            "from litellm[extra-proxy]). Run: "
+            'uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"'
+        )
+    if rt.a2a_ok is None and not allow_unverified_runtime:
+        raise RuntimeError(
+            "Unable to confirm litellm a2a-sdk runtime support (non-Python or unreadable "
+            f"launcher {executable}). Install via uv/pip or pass "
+            "--allow-unverified-runtime to proceed anyway."
+        )
+
+
+def _load_plist_with_rollback(
+    plist_file: Path,
+    *,
+    previous_bytes: bytes | None,
+    previous_mode: int,
+) -> None:
+    domain = _gui_domain()
+    _run_launchctl(["bootout", f"{domain}/{LAUNCH_AGENT_LABEL}"])
+    proc = _run_launchctl(["bootstrap", domain, str(plist_file)])
+    if proc.returncode == 0:
+        return
+
+    rollback_note = ""
+    if previous_bytes is not None:
+        plist_file.write_bytes(previous_bytes)
+        plist_file.chmod(previous_mode)
+        restore_proc = _run_launchctl(["bootstrap", domain, str(plist_file)])
+        if restore_proc.returncode != 0:
+            rollback_note = (
+                f"; rollback restore of previous LaunchAgent failed "
+                f"({restore_proc.returncode}): {restore_proc.stderr.strip()}"
+            )
+    else:
+        plist_file.unlink(missing_ok=True)
+    raise RuntimeError(
+        f"launchctl bootstrap failed ({proc.returncode}): {proc.stderr.strip()}{rollback_note}"
+    )
+
+
 def install_launch_agent(
     *,
     engine: EngineType,
@@ -237,24 +291,10 @@ def install_launch_agent(
     )
 
     if engine == "litellm" and load_now:
-        rt = assess_litellm_runtime(spec.program_arguments[0])
-        if not rt.status.meets_minimum:
-            raise RuntimeError(
-                rt.status.error
-                or f"litellm {rt.status.version_text} is below minimum required version 1.107.0."
-            )
-        if rt.a2a_ok is False:
-            raise RuntimeError(
-                f"LiteLLM {rt.status.version_text} failed card_resolver check (missing a2a-sdk "
-                "from litellm[extra-proxy]). Run: "
-                'uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"'
-            )
-        if rt.a2a_ok is None and not allow_unverified_runtime:
-            raise RuntimeError(
-                "Unable to confirm litellm a2a-sdk runtime support (non-Python or unreadable "
-                f"launcher {spec.program_arguments[0]}). Install via uv/pip or pass "
-                "--allow-unverified-runtime to proceed anyway."
-            )
+        _verify_litellm_runtime_for_launch_agent(
+            spec.program_arguments[0],
+            allow_unverified_runtime=allow_unverified_runtime,
+        )
 
     expanded_logs = logs_dir.expanduser()
     expanded_logs.mkdir(parents=True, exist_ok=True)
@@ -271,20 +311,11 @@ def install_launch_agent(
     plist_file.chmod(0o644)
 
     if load_now:
-        domain = _gui_domain()
-        _run_launchctl(["bootout", f"{domain}/{LAUNCH_AGENT_LABEL}"])
-        proc = _run_launchctl(["bootstrap", domain, str(plist_file)])
-        if proc.returncode != 0:
-            # Roll back plist and attempt to restore the previously active LaunchAgent.
-            if previous_bytes is not None:
-                plist_file.write_bytes(previous_bytes)
-                plist_file.chmod(previous_mode)
-                _run_launchctl(["bootstrap", domain, str(plist_file)])
-            else:
-                plist_file.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"launchctl bootstrap failed ({proc.returncode}): {proc.stderr.strip()}"
-            )
+        _load_plist_with_rollback(
+            plist_file,
+            previous_bytes=previous_bytes,
+            previous_mode=previous_mode,
+        )
     return plist_file
 
 

@@ -341,8 +341,12 @@ class SidecarConfig:
             host=_get_str(server, "host", DEFAULT_HOST, "server"),
             port=_get_int(server, "port", DEFAULT_PROXY_PORT, "server"),
             master_key=_get_str(server, "master_key", "", "server"),
-            allow_unauthenticated=_get_bool(server, "allow_unauthenticated", False, "server"),
-            allow_non_loopback=_get_bool(server, "allow_non_loopback", False, "server"),
+            allow_unauthenticated=_get_bool(
+                server, "allow_unauthenticated", default=False, section="server"
+            ),
+            allow_non_loopback=_get_bool(
+                server, "allow_non_loopback", default=False, section="server"
+            ),
             max_request_body_bytes=_get_int(
                 server, "max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES, "server"
             ),
@@ -395,7 +399,7 @@ def _get_str(mapping: Mapping[str, Any], key: str, default: str, section: str) -
     return val
 
 
-def _get_bool(mapping: Mapping[str, Any], key: str, default: bool, section: str) -> bool:
+def _get_bool(mapping: Mapping[str, Any], key: str, *, default: bool, section: str) -> bool:
     if key not in mapping:
         return default
     val = mapping[key]
@@ -648,11 +652,15 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
     return issues
 
 
+def _is_valid_port(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and 1 <= value <= 65535
+
+
 def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
     """Validate a SidecarConfig instance."""
     issues: list[ValidationIssue] = []
 
-    if isinstance(cfg.port, bool) or not isinstance(cfg.port, int) or not (1 <= cfg.port <= 65535):
+    if not _is_valid_port(cfg.port):
         issues.append(
             ValidationIssue(
                 severity="error",

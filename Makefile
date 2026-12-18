@@ -26,8 +26,9 @@ format: ## Format Python files with Ruff
 format-check: ## Verify formatting without modifying files
 	$(UV) run ruff format --check $(PYTHON_DIRS)
 
-typecheck: ## Run strict Mypy type checks on src
+typecheck: ## Run strict Mypy and Pyright type checks
 	$(UV) run mypy src
+	$(UV) run pyright
 
 test: ## Run pytest suite
 	$(UV) run pytest -v

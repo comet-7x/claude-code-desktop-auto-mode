@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 import httpx
@@ -19,7 +19,10 @@ def make_sse_bytes(events: list[tuple[str, dict[str, Any]]]) -> bytes:
 
 def make_mock_gateway_client(
     *,
-    upstream_handler: Callable[[httpx.Request], httpx.Response],
+    upstream_handler: (
+        Callable[[httpx.Request], httpx.Response]
+        | Callable[[httpx.Request], Coroutine[Any, Any, httpx.Response]]
+    ),
 ) -> httpx.AsyncClient:
     """Build an httpx.AsyncClient backed by an in-memory MockTransport."""
     return httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))

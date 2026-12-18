@@ -407,7 +407,7 @@ def _build_probe_payload(*, model: str, stream: bool) -> dict[str, Any]:
 
 def _evaluate_probe_results(
     *,
-    safeguard_results: list[dict[str, Any]] | None,
+    safeguard_results: Sequence[Any] | None,
     expected_tool_ids: Sequence[str],
     stream: bool,
     status_code: int,
@@ -436,9 +436,12 @@ def _evaluate_probe_results(
             ),
         )
 
+    raw_dicts: list[dict[str, Any]] = [
+        entry for entry in safeguard_results if isinstance(entry, dict)
+    ]
     target_entry: dict[str, Any] | None = None
-    for entry in safeguard_results:
-        if isinstance(entry, dict) and entry.get("type") == SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
+    for entry in raw_dicts:
+        if entry.get("type") == SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
             target_entry = entry
             break
 
@@ -450,7 +453,7 @@ def _evaluate_probe_results(
             status_code=status_code,
             tool_use_count=tool_use_count,
             warnings=warnings,
-            raw_safeguard_results=safeguard_results,
+            raw_safeguard_results=raw_dicts,
             error="safeguard_results did not include a dangerous_tool_use entry.",
         )
 
@@ -471,7 +474,7 @@ def _evaluate_probe_results(
             tool_use_count=tool_use_count,
             tool_verdicts=tool_verdicts,
             warnings=warnings,
-            raw_safeguard_results=safeguard_results,
+            raw_safeguard_results=raw_dicts,
             error=(
                 f"Gateway returned safeguard status '{status_type}' instead of 'available'. "
                 "Verify safeguards_classifier_model matches model_list verbatim."
@@ -488,7 +491,7 @@ def _evaluate_probe_results(
             tool_use_count=0,
             tool_verdicts=tool_verdicts,
             warnings=warnings,
-            raw_safeguard_results=safeguard_results,
+            raw_safeguard_results=raw_dicts,
             error=(
                 "Upstream model returned text without a tool_use block; "
                 "classifier tool evaluation could not be verified."
@@ -518,7 +521,7 @@ def _evaluate_probe_results(
             tool_use_count=tool_use_count,
             tool_verdicts=tool_verdicts,
             warnings=warnings,
-            raw_safeguard_results=safeguard_results,
+            raw_safeguard_results=raw_dicts,
             error=(
                 "Not every tool_use received a valid evaluated verdict: "
                 + ", ".join(missing_or_invalid)
@@ -534,7 +537,7 @@ def _evaluate_probe_results(
         tool_use_count=tool_use_count,
         tool_verdicts=tool_verdicts,
         warnings=warnings,
-        raw_safeguard_results=safeguard_results,
+        raw_safeguard_results=raw_dicts,
     )
 
 
@@ -611,7 +614,7 @@ async def verify_safeguard_roundtrip(
 
         # Streaming SSE mode
         accumulator = SseStreamAccumulator()
-        found_results: list[dict[str, Any]] | None = None
+        found_results: Sequence[Any] | None = None
         async with active_client.stream("POST", endpoint, headers=headers, json=payload) as resp:
             if resp.status_code != 200:
                 raw_err = await resp.aread()

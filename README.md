@@ -163,12 +163,12 @@ After `cam doctor` and `cam verify --both` pass:
 
 ## Development & Code Quality
 
-Engineering standards, `ruff` / `mypy` / `pytest` rules, and `uvx pre-commit` workflows are documented in [AGENTS.md](AGENTS.md) (with a companion [CLAUDE.md](CLAUDE.md) and [Makefile](Makefile)):
+Engineering standards, `ruff` / `mypy` / `pyright` / `pytest` rules, and `uvx pre-commit` workflows are documented in [AGENTS.md](AGENTS.md) (with a companion [CLAUDE.md](CLAUDE.md) and [Makefile](Makefile)):
 
 ```bash
 make sync               # Install project + dev dependencies via uv
 make precommit-install  # Install pre-commit & pre-push git hooks via uvx
-make check              # Run ruff check, ruff format --check, mypy src, and pytest
+make check              # Run ruff check, ruff format --check, mypy src, pyright, and pytest
 make precommit-run      # Run all pre-commit hooks across the repository
 ```
 

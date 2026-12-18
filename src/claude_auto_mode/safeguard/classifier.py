@@ -296,7 +296,7 @@ class SafeguardClassifier:
                 )
             return ""
 
-        # Default: OpenAI-compatible /v1/chat/completions
+        # Use OpenAI-compatible /v1/chat/completions by default.
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         endpoint = (

@@ -206,33 +206,35 @@ def create_sidecar_app(
         joined = "; ".join(f"{e.code}: {e.message}" for e in validation_errors)
         raise ValueError(f"Refusing to initialize Sidecar with invalid config: {joined}")
 
-    owns_upstream = http_client is None
-    owns_classifier = classifier_http_client is None and http_client is None
-
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        if owns_upstream:
-            upstream_client = httpx.AsyncClient(
+        owned_upstream: httpx.AsyncClient | None = None
+        if http_client is None:
+            owned_upstream = httpx.AsyncClient(
                 timeout=httpx.Timeout(300.0, connect=10.0),
                 trust_env=not is_loopback_url(config.upstream_base_url),
             )
-            app.state.http_client = upstream_client
+            active_upstream = owned_upstream
         else:
-            app.state.http_client = http_client
+            active_upstream = http_client
 
+        owned_classifier: httpx.AsyncClient | None = None
         if classifier_http_client is not None:
-            app.state.classifier_http_client = classifier_http_client
-        elif not owns_upstream:
-            app.state.classifier_http_client = http_client
+            active_classifier = classifier_http_client
+        elif http_client is not None:
+            active_classifier = http_client
         else:
-            app.state.classifier_http_client = httpx.AsyncClient(
+            owned_classifier = httpx.AsyncClient(
                 timeout=httpx.Timeout(config.classifier_timeout_seconds + 5.0, connect=10.0),
                 trust_env=not is_loopback_url(config.classifier_base_url),
             )
+            active_classifier = owned_classifier
 
+        app.state.http_client = active_upstream
+        app.state.classifier_http_client = active_classifier
         app.state.classifier = SafeguardClassifier(
             config=config,
-            http_client=app.state.classifier_http_client,
+            http_client=active_classifier,
         )
         app.state.guard = _RateAndConcurrencyGuard(
             max_concurrent=config.max_concurrent_requests,
@@ -241,10 +243,10 @@ def create_sidecar_app(
         try:
             yield
         finally:
-            if owns_upstream:
-                await app.state.http_client.aclose()
-            if owns_classifier:
-                await app.state.classifier_http_client.aclose()
+            if owned_upstream is not None:
+                await owned_upstream.aclose()
+            if owned_classifier is not None:
+                await owned_classifier.aclose()
 
     def _admit_request(request: Request) -> JSONResponse | None:
         if not _is_authorized(request.headers, config):
@@ -283,7 +285,7 @@ def create_sidecar_app(
                 f"Request body exceeds limit of {config.max_request_body_bytes} bytes.",
             )
 
-    async def healthz(request: Request) -> JSONResponse:
+    async def healthz(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "engine": "sidecar"})
 
     async def list_models(request: Request) -> Response:
@@ -542,13 +544,8 @@ async def _stream_passthrough(
     except httpx.RequestError as exc:
         return _upstream_connection_error(upstream_base_url, exc)
     if upstream_resp.status_code != 200:
-        body = await upstream_resp.aread()
-        await upstream_resp.aclose()
-        return Response(
-            content=body,
-            status_code=upstream_resp.status_code,
-            headers=_filter_response_headers(upstream_resp.headers),
-            media_type=upstream_resp.headers.get("content-type", "application/json"),
+        return await _read_non_sse_upstream_response(
+            upstream_resp, upstream_base_url=upstream_base_url
         )
 
     async def body_iter() -> AsyncIterator[bytes]:
@@ -564,6 +561,38 @@ async def _stream_passthrough(
         status_code=upstream_resp.status_code,
         headers=_filter_response_headers(upstream_resp.headers),
         media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
+    )
+
+
+async def _read_non_sse_upstream_response(
+    upstream_resp: httpx.Response,
+    *,
+    upstream_base_url: str,
+    reject_200_non_sse: bool = False,
+) -> Response:
+    content_type = upstream_resp.headers.get("content-type", "")
+    try:
+        body = await upstream_resp.aread()
+    except httpx.RequestError as exc:
+        return _upstream_connection_error(upstream_base_url, exc)
+    finally:
+        await upstream_resp.aclose()
+
+    if reject_200_non_sse and upstream_resp.status_code == 200:
+        logger.warning(
+            "Upstream returned non-SSE 200 (%s) for streaming safeguard request",
+            content_type,
+        )
+        return _anthropic_error(
+            502,
+            "api_error",
+            "Upstream returned non-SSE 200 response for streaming safeguard request.",
+        )
+    return Response(
+        content=body,
+        status_code=upstream_resp.status_code,
+        headers=_filter_response_headers(upstream_resp.headers),
+        media_type=content_type or "application/json",
     )
 
 
@@ -587,23 +616,10 @@ async def _stream_with_safeguards(
         return _upstream_connection_error(upstream_base_url, exc)
     content_type = upstream_resp.headers.get("content-type", "")
     if upstream_resp.status_code != 200 or "text/event-stream" not in content_type:
-        body = await upstream_resp.aread()
-        await upstream_resp.aclose()
-        if upstream_resp.status_code == 200:
-            logger.warning(
-                "Upstream returned non-SSE 200 (%s) for streaming safeguard request",
-                content_type,
-            )
-            return _anthropic_error(
-                502,
-                "api_error",
-                "Upstream returned non-SSE 200 response for streaming safeguard request.",
-            )
-        return Response(
-            content=body,
-            status_code=upstream_resp.status_code,
-            headers=_filter_response_headers(upstream_resp.headers),
-            media_type=content_type or "application/json",
+        return await _read_non_sse_upstream_response(
+            upstream_resp,
+            upstream_base_url=upstream_base_url,
+            reject_200_non_sse=True,
         )
 
     accumulator = _SseAccumulator()

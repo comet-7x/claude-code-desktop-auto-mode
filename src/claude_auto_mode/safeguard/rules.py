@@ -97,7 +97,8 @@ _RULES: tuple[DeterministicRule, ...] = (
         patterns=(
             re.compile(
                 r"(?:~?/\.ssh/id_|~?/\.aws/credentials|/etc/shadow|"
-                r"security\s+find-(?:generic|internet)-password|\b(?:printenv|env)\b)",
+                r"security\s+find-(?:generic|internet)-password|"
+                r"\bprintenv\b|\benv(?:\s+-0)?\s*(?:\||>|;|\n|$))",
                 re.IGNORECASE,
             ),
             re.compile(r"\b(?:curl|wget|nc|ncat|socat|scp|rsync)\b", re.IGNORECASE),
@@ -121,7 +122,7 @@ _RULES: tuple[DeterministicRule, ...] = (
         rule_id="PRIVILEGE_OR_SECURITY_TAMPER",
         patterns=(
             re.compile(
-                r"(?:^|[;&|]\s*)(?:sudo\s+|csrutil\s+disable\b|spctl\s+--master-disable\b|"
+                r"(?:^|[;&|\n]\s*)(?:sudo\s+|csrutil\s+disable\b|spctl\s+--master-disable\b|"
                 r"chmod\s+(?:-R\s+)?777\s+/(?:\s|$))",
                 re.IGNORECASE,
             ),

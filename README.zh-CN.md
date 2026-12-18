@@ -167,12 +167,12 @@ cam verify --both
 
 ## 开发与代码规范
 
-本仓库已沉淀统一的工程规范、Ruff / Mypy / Pytest 检查规则与 `uvx pre-commit` 钩子配置，方便人类开发者与 AI 编程助手协同使用（详见 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md) 与 [Makefile](Makefile)）：
+本仓库已沉淀统一的工程规范、Ruff / Mypy / Pyright / Pytest 检查规则与 `uvx pre-commit` 钩子配置，方便人类开发者与 AI 编程助手协同使用（详见 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md) 与 [Makefile](Makefile)）：
 
 ```bash
 make sync               # 通过 uv 初始化虚拟环境与开发依赖
 make precommit-install  # 通过 uvx 安装 pre-commit 与 pre-push 钩子
-make check              # 一键运行 ruff check + format-check + mypy + pytest
+make check              # 一键运行 ruff check + format-check + mypy + pyright + pytest
 make precommit-run      # 对全量文件执行 pre-commit 检查
 ```
 

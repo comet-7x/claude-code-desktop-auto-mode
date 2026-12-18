@@ -26,5 +26,5 @@ jobs:
       - name: Install project and dev dependencies
         run: make sync
 
-      - name: Run full quality gate (ruff, format, mypy, pytest)
+      - name: Run full quality gate (ruff, format, mypy, pyright, pytest)
         run: make check

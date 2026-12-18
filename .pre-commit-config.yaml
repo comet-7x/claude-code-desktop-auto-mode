@@ -36,6 +36,13 @@ repos:
         types_or: [python, pyi]
         pass_filenames: false
 
+      - id: pyright
+        name: pyright
+        entry: uv run pyright
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+
       - id: pytest-pre-push
         name: pytest (pre-push)
         entry: uv run pytest

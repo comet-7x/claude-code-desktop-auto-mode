@@ -463,3 +463,15 @@ def test_cli_config_autodetect_mismatch_and_contract_failures(
         env={"COLUMNS": "200"},
     )
     assert "unable to confirm a2a-sdk runtime" in doc_res.output
+
+    # doctor with corrupt config still renders full table and marks Proxy Environment UNKNOWN
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+    doc_corrupt = runner.invoke(
+        app,
+        ["doctor", "--config", str(corrupt_cfg), "--magpie-url", "http://127.0.0.1:59999"],
+        env={"COLUMNS": "200"},
+    )
+    assert doc_corrupt.exit_code != 0
+    assert "Gateway Config" in doc_corrupt.output
+    assert "UNKNOWN" in doc_corrupt.output
+    assert "AUTO-ISOLATED" not in doc_corrupt.output

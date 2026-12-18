@@ -54,6 +54,7 @@ litellm = [
 ]
 dev = [
   "mypy>=1.13.0",
+  "pyright>=1.1.400",
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",
   "ruff>=0.8.0",
@@ -86,32 +87,112 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
 select = [
-  "E",     # pycodestyle errors
-  "W",     # pycodestyle warnings
-  "F",     # pyflakes
-  "I",     # isort
-  "N",     # pep8-naming
-  "B",     # flake8-bugbear
-  "UP",    # pyupgrade
-  "ASYNC", # flake8-async (prevents blocking calls in async code)
-  "C4",    # flake8-comprehensions
-  "PIE",   # flake8-pie
-  "PT",    # flake8-pytest-style
-  "PTH",   # flake8-use-pathlib
-  "RET",   # flake8-return
-  "SIM",   # flake8-simplify
-  "S",     # flake8-bandit
-  "RUF",   # ruff-specific
+  # Correctness and dead code.
+  "E", "W", "F", "I", "UP", "B", "RUF100",
+  # Existing project families kept while adopting the stricter policy.
+  "N", "C4", "PIE", "PT", "PTH", "S", "RUF",
+  # Structure and nested-block control.
+  "C90",      # C901: cyclomatic complexity
+  "PLR0912",  # too many branches
+  "PLR0913",  # too many arguments
+  "PLR0915",  # too many statements
+  "PLR1702",  # too many nested blocks (preview; enabled via lint.preview)
+  "RET",      # early, explicit return structure
+  "SIM",      # redundant branches; SIM115 enforces context managers
+  # Data modeling and interface contracts.
+  "ANN401",   # disallow explicit typing.Any
+  "PLR2004",  # magic values in comparisons
+  "FBT",      # boolean positional argument traps
+  "ARG",      # unused function parameters
+  # Error handling, logging, datetime, and boundary safety.
+  "BLE",      # no blind `except Exception`
+  "TRY",      # exception-handling conventions
+  "DTZ",      # require timezone-aware datetimes
+  "G",        # logging format-string safety
+  "S110",     # no try/except/pass
+  "S112",     # no try/except/continue
+  "S113",     # HTTP requests must set timeout
+  # Async safety and encapsulation boundary.
+  "ASYNC",    # no blocking HTTP/file/subprocess calls in async code
+  "SLF001",   # no external access to _private members
+  "ERA001",   # commented-out code
 ]
 ignore = [
-  "S101", # allow assert in tests (handled cleanly via per-file-ignores too)
+  "TRY003",  # allow detailed inline exception messages
+  "SIM108",  # do not force clear if/else into a ternary
+  "RET504",  # allow named values before return for clarity/debugging
+  "S101",    # asserts are allowed (repository-wide; see per-file-ignores)
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["S101", "S104", "S105", "S106"]
+"tests/**/*.py" = [
+  "PLR2004",  # assertion magic numbers are expected in tests
+  "FBT",      # pytest.mark.parametrize often passes booleans
+  "SLF001",   # white-box tests may inspect internal state
+  "ARG",      # pytest fixtures may be intentionally unused
+  "ANN401",
+  "S101",     # allow assert
+  "S104",
+  "S105",
+  "S106",
+  "ERA001",   # tests may keep commented-out scenario scaffolding
+  "TRY003",
+  "PLR0913",  # pytest fixtures can push helper signatures over the limit
+]
 "src/claude_auto_mode/constants.py" = ["S105"]
-"src/claude_auto_mode/config.py" = ["S105"]
+
+# Temporary grandfathered hotspots. Keep these narrow and remove each entry
+# when the corresponding architecture-level call site is refactored.
+"src/claude_auto_mode/claude_inspector.py" = ["C90", "PLR0912", "PLR0915", "PLR1702", "TRY004", "ANN401"]
+"src/claude_auto_mode/cli.py" = ["C90", "PLR0912", "PLR0913", "PLR0915", "PLR2004", "FBT", "TRY300", "BLE001"]
+"src/claude_auto_mode/config.py" = ["C90", "PLR0912", "PLR0913", "PLR0915", "PLR2004", "TRY004", "ANN401"]
+"src/claude_auto_mode/probe.py" = ["C90", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "PLR2004"]
+"src/claude_auto_mode/safeguard/classifier.py" = ["PLR2004", "ANN401", "BLE001"]
+"src/claude_auto_mode/safeguard/protocol.py" = ["PLR1702", "ANN401"]
+"src/claude_auto_mode/safeguard/rules.py" = ["ANN401"]
+"src/claude_auto_mode/safeguard/server.py" = ["C90", "PLR0912", "PLR0913", "PLR0915", "PLR1702", "PLR2004", "ANN401"]
+"src/claude_auto_mode/service.py" = ["PLR0913"]
+"tests/test_sidecar_server.py" = ["C90", "PLR0915", "PLR1702"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-nested-blocks = 4
+max-args = 5
+max-branches = 10
+max-statements = 40
+
+[tool.pyright]
+include = ["src", "tests"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+
+reportUnknownParameterType = "error"
+# Dynamic YAML/JSON mappings (dict[str, Any]) are already checked by mypy --strict;
+# keeping unknown-expression propagation quiet prevents 200+ false-positive dict warnings.
+reportUnknownVariableType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownMemberType = "none"
+reportMissingParameterType = "error"
+
+reportOptionalMemberAccess = "error"
+reportOptionalSubscript = "error"
+reportOptionalCall = "error"
+
+reportUnnecessaryComparison = "warning"
+reportUnnecessaryIsInstance = "warning"
+reportUnreachable = "warning"
+reportUnusedFunction = "warning"
+reportUnusedImport = "error"
+reportUnusedVariable = "warning"
+
+reportMissingTypeStubs = "none"
 
 [tool.mypy]
 python_version = "3.11"

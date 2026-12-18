@@ -279,3 +279,27 @@ def test_install_blocks_unverified_litellm_and_uninstall_checks_bootout(
     monkeypatch.setattr("claude_auto_mode.service._run_launchctl", benign_absent_launchctl)
     assert uninstall_launch_agent(agents_dir=tmp_path / "agents") is True
     assert not installed_plist.exists()
+
+    # Rollback restore failure is explicitly reported in RuntimeError
+    plist_file = launch_agent_plist_path(agents_dir=tmp_path / "agents")
+    plist_file.write_bytes(b"<plist>old</plist>")
+    sidecar_cfg = tmp_path / "sidecar-rb.yaml"
+    write_yaml_file(
+        sidecar_cfg,
+        SidecarConfig(master_key="sk-local-valid", classifier_model="gpt-4o-mini").to_dict(),
+    )
+
+    def double_fail_launchctl(args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[0] == "bootstrap":
+            return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="failed")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("claude_auto_mode.service._run_launchctl", double_fail_launchctl)
+    with pytest.raises(RuntimeError, match="rollback restore of previous LaunchAgent failed"):
+        install_launch_agent(
+            engine="sidecar",
+            config_path=sidecar_cfg,
+            agents_dir=tmp_path / "agents",
+            logs_dir=tmp_path / "logs",
+            load_now=True,
+        )

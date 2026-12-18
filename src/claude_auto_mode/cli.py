@@ -123,6 +123,8 @@ def _detect_default_engine(explicit: EngineType | None) -> EngineType:
 def _resolve_engine_and_config(
     explicit_engine: EngineType | None,
     config_path: Path | None,
+    *,
+    allow_parse_error: bool = False,
 ) -> tuple[EngineType, Path]:
     """Resolve engine and config path, inferring engine from --config YAML when present."""
     if config_path is None:
@@ -136,8 +138,8 @@ def _resolve_engine_and_config(
     try:
         raw = load_yaml_file(expanded)
     except Exception as exc:
-        if explicit_engine is not None:
-            return explicit_engine, expanded
+        if explicit_engine is not None or allow_parse_error:
+            return _detect_default_engine(explicit_engine), expanded
         err_console.print(f"[red]Failed to parse {expanded}:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
@@ -170,6 +172,42 @@ def _load_and_validate(
     )
 
 
+def _extract_proxy_defaults_from_raw(
+    engine: EngineType,
+    raw: dict[str, object],
+    *,
+    config_label: Path,
+    strict: bool = False,
+) -> tuple[str | None, str | None]:
+    if engine == "litellm":
+        general = raw.get("general_settings")
+        if strict and not isinstance(general, dict):
+            raise ValueError(f"{config_label} is missing a general_settings mapping.")
+        master_key = (
+            str(general.get("master_key"))
+            if isinstance(general, dict) and isinstance(general.get("master_key"), str)
+            else None
+        )
+        model_list = raw.get("model_list")
+        if strict and (not isinstance(model_list, list) or not model_list):
+            raise ValueError(f"{config_label} is missing a non-empty model_list.")
+        first_model: str | None = None
+        if isinstance(model_list, list) and model_list:
+            first = model_list[0]
+            if isinstance(first, dict) and isinstance(first.get("model_name"), str):
+                first_model = first["model_name"]
+        return master_key, first_model
+
+    try:
+        cfg = SidecarConfig.from_dict(raw)
+    except Exception:
+        if strict:
+            raise
+        return None, None
+    first_alias = next(iter(cfg.model_aliases), None)
+    return cfg.master_key or None, first_alias or (cfg.classifier_model or None)
+
+
 def _extract_proxy_defaults(
     engine: EngineType,
     config_path: Path,
@@ -185,34 +223,7 @@ def _extract_proxy_defaults(
         if strict:
             raise
         return None, None
-
-    if engine == "litellm":
-        general = raw.get("general_settings")
-        if strict and not isinstance(general, dict):
-            raise ValueError(f"{config_path} is missing a general_settings mapping.")
-        master_key = (
-            str(general.get("master_key"))
-            if isinstance(general, dict) and isinstance(general.get("master_key"), str)
-            else None
-        )
-        model_list = raw.get("model_list")
-        if strict and (not isinstance(model_list, list) or not model_list):
-            raise ValueError(f"{config_path} is missing a non-empty model_list.")
-        first_model: str | None = None
-        if isinstance(model_list, list) and model_list:
-            first = model_list[0]
-            if isinstance(first, dict) and isinstance(first.get("model_name"), str):
-                first_model = first["model_name"]
-        return master_key, first_model
-
-    try:
-        cfg = SidecarConfig.from_dict(raw)
-        first_alias = next(iter(cfg.model_aliases), None)
-        return cfg.master_key or None, first_alias or (cfg.classifier_model or None)
-    except Exception:
-        if strict:
-            raise
-        return None, None
+    return _extract_proxy_defaults_from_raw(engine, raw, config_label=config_path, strict=strict)
 
 
 @app.command()
@@ -282,40 +293,48 @@ def init(
 
     default_upstream = upstream_model or (discovered[0] if discovered else "gpt-5")
     if not yes:
-        upstream_model = typer.prompt("Magpie upstream coding model ID", default=default_upstream)
-        classifier_model = typer.prompt(
-            "Magpie safeguard classifier model ID (fast model recommended)",
-            default=classifier_model or upstream_model,
+        resolved_upstream = str(
+            typer.prompt("Magpie upstream coding model ID", default=default_upstream)
+        )
+        resolved_classifier = str(
+            typer.prompt(
+                "Magpie safeguard classifier model ID (fast model recommended)",
+                default=classifier_model or resolved_upstream,
+            )
         )
         if engine == "litellm":
-            coding_name = typer.prompt("Exposed LiteLLM model_name", default=coding_name)
+            coding_name = str(typer.prompt("Exposed LiteLLM model_name", default=coding_name))
         if magpie_key is None:
-            magpie_key = typer.prompt(
-                "Magpie API key",
-                default="magpie-local-key",
-                hide_input=True,
+            resolved_magpie_key = str(
+                typer.prompt(
+                    "Magpie API key",
+                    default="magpie-local-key",
+                    hide_input=True,
+                )
             )
+        else:
+            resolved_magpie_key = magpie_key
     else:
-        upstream_model = default_upstream
-        classifier_model = classifier_model or upstream_model
-        magpie_key = magpie_key or os.environ.get("MAGPIE_API_KEY", "magpie-local-key")
+        resolved_upstream = default_upstream
+        resolved_classifier = classifier_model or resolved_upstream
+        resolved_magpie_key = magpie_key or os.environ.get("MAGPIE_API_KEY", "magpie-local-key")
 
     resolved_master_key = master_key or generate_master_key(
         "sk-local-litellm" if engine == "litellm" else "sk-local-sidecar"
     )
 
     if engine == "litellm":
-        same_model = strip_provider_prefix(classifier_model) == strip_provider_prefix(
-            upstream_model
+        same_model = strip_provider_prefix(resolved_classifier) == strip_provider_prefix(
+            resolved_upstream
         )
         payload = build_litellm_config(
             coding_model_name=coding_name,
-            upstream_coding_model_id=upstream_model,
+            upstream_coding_model_id=resolved_upstream,
             magpie_openai_base_url=openai_base,
-            magpie_api_key=magpie_key,
+            magpie_api_key=resolved_magpie_key,
             master_key=resolved_master_key,
             classifier_model_name=coding_name if same_model else "safeguard-classifier",
-            upstream_classifier_model_id=classifier_model,
+            upstream_classifier_model_id=resolved_classifier,
         )
         issues = validate_litellm_config(payload)
     else:
@@ -324,12 +343,12 @@ def init(
             port=DEFAULT_PROXY_PORT,
             master_key=resolved_master_key,
             upstream_base_url=base_no_v1,
-            upstream_api_key=magpie_key,
+            upstream_api_key=resolved_magpie_key,
             classifier_base_url=openai_base,
-            classifier_api_key=magpie_key,
-            classifier_model=strip_provider_prefix(classifier_model),
-            model_aliases={coding_name: strip_provider_prefix(upstream_model)}
-            if coding_name != upstream_model
+            classifier_api_key=resolved_magpie_key,
+            classifier_model=strip_provider_prefix(resolved_classifier),
+            model_aliases={coding_name: strip_provider_prefix(resolved_upstream)}
+            if coding_name != resolved_upstream
             else {},
         )
         payload = sidecar_cfg.to_dict()
@@ -598,7 +617,7 @@ def doctor(
     ] = DEFAULT_PROXY_URL,
 ) -> None:
     """Inspect environment, config alignment, Magpie, proxy, and Claude settings."""
-    chosen_engine, target = _resolve_engine_and_config(engine, config_path)
+    chosen_engine, target = _resolve_engine_and_config(engine, config_path, allow_parse_error=True)
     table = Table(title=f"Claude Auto Mode Doctor ({chosen_engine})")
     table.add_column("Check", style="bold")
     table.add_column("Status")
@@ -667,7 +686,7 @@ def doctor(
 
     # 2. Config validation
     master_key: str | None = None
-    loopback_only = True
+    loopback_only: bool | None = None
     if not target.exists():
         has_failures = True
         table.add_row("Gateway Config", "[red]MISSING[/red]", f"{target} does not exist")
@@ -675,16 +694,16 @@ def doctor(
         try:
             raw_cfg, issues = _load_and_validate(chosen_engine, target)
             loopback_only = engine_config_targets_loopback_only(chosen_engine, raw_cfg)
-            master_key, _ = _extract_proxy_defaults(chosen_engine, target)
+            master_key, _ = _extract_proxy_defaults_from_raw(
+                chosen_engine, raw_cfg, config_label=target
+            )
             errors = [i for i in issues if i.severity == "error"]
             warns = [i for i in issues if i.severity == "warning"]
             if errors:
                 has_failures = True
-                table.add_row(
-                    "Gateway Config",
-                    "[red]ERROR[/red]",
-                    "; ".join(f"{e.code}: {e.message}" for e in errors),
-                )
+                combined = [f"{e.code}: {e.message}" for e in errors]
+                combined.extend(f"[WARN] {w.code}: {w.message}" for w in warns)
+                table.add_row("Gateway Config", "[red]ERROR[/red]", "; ".join(combined))
             elif warns:
                 table.add_row(
                     "Gateway Config",
@@ -705,7 +724,14 @@ def doctor(
     proxy_vars = detect_proxy_env_vars()
     if proxy_vars:
         var_names = ", ".join(proxy_vars)
-        if loopback_only:
+        if loopback_only is None:
+            table.add_row(
+                "Proxy Environment",
+                "[yellow]UNKNOWN[/yellow]",
+                f"PROXY_ENVIRONMENT: detected ({var_names}); "
+                "cannot confirm loopback-only targets until config is valid",
+            )
+        elif loopback_only:
             table.add_row(
                 "Proxy Environment",
                 "[green]AUTO-ISOLATED[/green]",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -572,3 +573,45 @@ async def test_sidecar_p0_p1_hardening_regressions() -> None:
                                 json={"model": "gpt-5", "messages": []},
                             )
                             assert third_resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_sidecar_streaming_non_sse_error_closes_response_and_maps_read_errors() -> None:
+    close_calls = 0
+
+    class FailingReadStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if close_calls < 0:
+                yield b""
+            raise httpx.ReadTimeout("stream body read timed out")
+
+        async def aclose(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            500,
+            headers={"content-type": "application/json"},
+            stream=FailingReadStream(),
+        )
+
+    cfg = SidecarConfig(master_key="sk-local", classifier_model="gpt-4o-mini")
+    async with make_mock_gateway_client(upstream_handler=upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                resp = await client.post(
+                    "/v1/messages",
+                    headers={"x-api-key": "sk-local", "anthropic-beta": SAFEGUARDS_BETA_HEADER},
+                    json={
+                        "model": "gpt-5",
+                        "stream": True,
+                        "safeguards": [{"type": "dangerous_tool_use"}],
+                        "messages": [],
+                    },
+                )
+    assert resp.status_code == 502
+    assert resp.json()["error"]["type"] == "api_connection_error"
+    assert close_calls == 1

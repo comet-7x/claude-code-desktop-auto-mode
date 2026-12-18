@@ -32,15 +32,19 @@ make precommit-run         # uvx pre-commit run --all-files
 
 - **Target Python:** `>=3.11` (developed and tested across Python 3.11, 3.12, and 3.13). Always begin modules with `from __future__ import annotations`.
 - **Formatting:** Ruff formatter with `line-length = 100`, LF line endings (`.editorconfig`), and 4-space indentation.
-- **Ruff Rules Enforced:**
-  - `E`, `W`, `F`, `I`: PEP 8 style, pyflakes correctness, and import sorting (`isort`).
-  - `N`: PEP 8 naming conventions.
-  - `B`, `C4`, `PIE`, `RET`, `SIM`, `UP`, `RUF`: bugbear checks, modern Python 3.11+ syntax (`datetime.UTC`, union `|`), early returns, and comprehension clarity.
-  - `ASYNC`: prevents accidental blocking calls inside `async def` functions.
-  - `PTH`: prefer `pathlib.Path` over `os.path`.
-  - `PT`: consistent `pytest` style and assertions.
-  - `S`: Bandit security checks (never use `shell=True`, bind non-loopback carelessly, or ignore unsafe subprocess calls).
-- **Strict Type Checking:** `mypy --strict` must pass on `src/` with zero errors.
+- **Ruff Rules Enforced:** `pyproject.toml` is the source of truth. The enforced set covers:
+  - Correctness/dead code: `E`, `W`, `F`, `I`, `UP`, `B`, `RUF100`, plus existing `N`, `C4`, `PIE`, `PT`, `PTH`, `S`, `RUF`.
+  - Structure/nesting: `C90`, `PLR0912`, `PLR0913`, `PLR0915`, `PLR1702`, `RET`, `SIM`.
+  - Contracts/boundaries: `ANN401`, `PLR2004`, `FBT`, `ARG`, `BLE`, `TRY`, `DTZ`, `G`, `S110`, `S112`, `S113`, `ASYNC`, `SLF001`, `ERA001`.
+  - Thresholds: cyclomatic complexity `10`, nested blocks `4`, arguments `5`, branches `10`, statements `40`.
+  - Preview policy: `[tool.ruff.lint]` sets `preview = true` and `explicit-preview-rules = true` so only explicitly selected preview rules (`PLR1702`) run in the linter without switching `[tool.ruff]` / formatter preview behavior. Avoid `--no-preview` on `ruff format`, which emits stale selection warnings for `PLR1702`.
+  - Grandfathered hotspots: a small set of existing modules has narrow per-file ignores recorded in `pyproject.toml`. New code in those files is still checked; remove each ignore only after refactoring the named hotspot.
+  - Tests have focused per-file ignores for magic numbers, boolean fixtures, white-box access, unused fixture parameters, and asserts; do not widen them to hide production issues.
+- **Static analysis boundary:** Ruff and Pyright catch syntax-shape, type-boundary, and known-runtime-risk issues only; they are not semantic reviewers. The following remain manual/AI review responsibilities:
+  - Business semantics: whether a fallback, cache, retry, or fail-open/fail-closed path is correct for this product.
+  - Abstraction quality: whether module boundaries and interfaces are justified, not merely free of lint errors.
+  - Implicit side effects: config mutation, subprocess/env changes, file writes, network calls, logging of secrets, and ordering hazards.
+- **Type Checking:** Both `mypy --strict` (`src/`) and `pyright` (`src/` and `tests/`, configured in `[tool.pyright]`) must pass with zero errors as part of `make typecheck` / `make check` and pre-commit.
   - Prefer exact return annotations and narrow dataclasses over `# type: ignore`.
   - Keep CLI option handlers (`cli.py`) and protocol structures (`protocol.py`) strongly typed.
 
@@ -75,7 +79,7 @@ Keep modules small, single-purpose, and cleanly separated:
    - Never decrypt, read, or print encrypted API keys stored in `~/Library/Application Support/Claude-3p/`.
 4. **Classifier Safety Boundaries:**
    - Sidecar defaults to `fail_mode: flag` (fail-closed on timeout/error) and applies deterministic hard-deny rules (`rules.py`) before any LLM call.
-   - Always wrap untrusted conversation history and tool arguments inside `<untrusted_transcript>` / `<untrusted_tool_calls>` delimiters and validate LLM verdicts against `{"not_flagged", "flagged"}`.
+   - Always wrap untrusted client metadata, conversation history, and tool arguments inside `<untrusted_client_context>`, `<untrusted_transcript>`, and `<untrusted_tool_calls>` delimiters (escaping `</untrusted_` closing tags) and validate LLM verdicts against `{"not_flagged", "flagged"}`.
    - Prompt-based LLM classification is **not** a standalone strong security boundary; treat Sidecar as a prototype/fallback engine behind LiteLLM `>= 1.108.0` LTS.
 5. **No Destructive Edits Without Backups:** Always create a timestamped `.bak` copy before modifying `~/.claude/settings.json`.
 
@@ -124,7 +128,7 @@ Mandatory workflow:
    Instead require the proxy stack to be functional and install `socksio` into the LiteLLM tool env:
 
    ```bash
-   uv tool install --force --with socksio "litellm[proxy]>=1.108.0"
+   uv tool install --force --with socksio "litellm[proxy,extra-proxy]>=1.108.0"
    ```
 
 6. `cam doctor` must inspect `Proxy Environment` / `PROXY_ENVIRONMENT` (listing variable names
