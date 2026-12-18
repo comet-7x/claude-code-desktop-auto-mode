@@ -7,9 +7,9 @@ This guide covers the primary recommended setup using **LiteLLM Proxy** in front
 LiteLLM added `safeguards_classifier_model` in `v1.107.0` and hardened it in the `v1.108.0 LTS` line (`v1.114.0+` adds prompt & transcript budget tuning knobs):
 
 ```bash
-uv tool install --upgrade "litellm[proxy]>=1.108.0"
+uv tool install --upgrade "litellm[proxy,extra-proxy]>=1.108.0"
 # or:
-pip install -U "litellm[proxy]>=1.108.0"
+pip install -U "litellm[proxy,extra-proxy]>=1.108.0"
 
 litellm --version
 ```

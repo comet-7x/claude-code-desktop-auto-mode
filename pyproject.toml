@@ -50,7 +50,7 @@ dependencies = [
 
 [project.optional-dependencies]
 litellm = [
-  "litellm[proxy]>=1.108.0",
+  "litellm[proxy,extra-proxy]>=1.108.0",
 ]
 dev = [
   "mypy>=1.13.0",

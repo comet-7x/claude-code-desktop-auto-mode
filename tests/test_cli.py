@@ -234,6 +234,7 @@ def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
         "claude_auto_mode.cli.resolve_engine_command",
         lambda **_: ["/usr/local/bin/litellm", "--config", "cfg.yaml"],
     )
+    monkeypatch.setattr("claude_auto_mode.cli.check_litellm_a2a_runtime", lambda _: True)
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
 
     captured_envs: list[dict[str, str] | None] = []
@@ -290,3 +291,44 @@ def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
     res_remote = runner.invoke(app, ["start", "--engine", "litellm", "--config", str(remote_cfg)])
     assert res_remote.exit_code == 0
     assert captured_envs[1] is None
+
+
+def test_cli_start_litellm_fails_fast_on_missing_a2a_extra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_auto_mode.probe import LiteLLMStatus
+
+    monkeypatch.setattr(
+        "claude_auto_mode.cli.check_litellm_installation",
+        lambda: LiteLLMStatus(
+            installed=True,
+            executable_path="/usr/local/bin/litellm",
+            version_text="1.114.0",
+            version_tuple=(1, 114, 0),
+            meets_minimum=True,
+            meets_recommended=True,
+        ),
+    )
+    monkeypatch.setattr("claude_auto_mode.cli.check_litellm_a2a_runtime", lambda _: False)
+
+    cfg = tmp_path / "litellm.yaml"
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "litellm",
+            "--yes",
+            "--magpie-url",
+            "http://127.0.0.1:3425",
+            "--magpie-key",
+            "k",
+            "--upstream-model",
+            "gpt-5",
+            "--config",
+            str(cfg),
+        ],
+    )
+    res = runner.invoke(app, ["start", "--engine", "litellm", "--config", str(cfg)])
+    assert res.exit_code != 0
+    assert "extra-proxy" in res.output

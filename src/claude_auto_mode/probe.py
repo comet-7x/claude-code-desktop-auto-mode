@@ -155,8 +155,7 @@ def check_litellm_installation(executable: str = "litellm") -> LiteLLMStatus:
     )
 
 
-def check_litellm_socksio_support(executable_path: str | None) -> bool | None:
-    """Return True if litellm's Python interpreter can import socksio, False if missing."""
+def _resolve_litellm_python(executable_path: str | None) -> str | None:
     if not executable_path:
         return None
     exe = Path(executable_path)
@@ -169,22 +168,42 @@ def check_litellm_socksio_support(executable_path: str | None) -> bool | None:
     parts = first_line[2:].strip().split()
     if not parts:
         return None
-    python_bin = (
-        shutil.which(parts[1]) if parts[0].endswith("/env") and len(parts) > 1 else parts[0]
-    )
+    return shutil.which(parts[1]) if parts[0].endswith("/env") and len(parts) > 1 else parts[0]
+
+
+def _run_litellm_python_probe(executable_path: str | None, code: str) -> bool | None:
+    python_bin = _resolve_litellm_python(executable_path)
     if not python_bin:
         return None
     try:
         proc = subprocess.run(  # noqa: S603
-            [python_bin, "-c", "import socksio"],
+            [python_bin, "-c", code],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=10,
+            env=build_clean_subprocess_env(),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.returncode == 0
+
+
+def check_litellm_socksio_support(executable_path: str | None) -> bool | None:
+    """Return True if litellm's Python interpreter can import socksio, False if missing."""
+    return _run_litellm_python_probe(executable_path, "import socksio")
+
+
+def check_litellm_a2a_runtime(executable_path: str | None) -> bool | None:
+    """Return False if litellm.a2a_protocol.card_resolver crashes due to missing a2a-sdk."""
+    script = (
+        "import importlib\n"
+        "try:\n"
+        "    importlib.import_module('litellm.a2a_protocol.card_resolver')\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+    )
+    return _run_litellm_python_probe(executable_path, script)
 
 
 def check_configured_proxy_reachability(

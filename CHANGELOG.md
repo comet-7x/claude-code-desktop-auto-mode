@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `cam doctor` adds a `Proxy Environment` check displaying variable names only (never values/credentials): marks loopback setups as `AUTO-ISOLATED`, and checks proxy reachability + `socksio` availability in LiteLLM's Python env for non-loopback targets.
   - Core package bundles `httpx[socks]` (`socksio`) so CLI probes and Sidecar work out of the box with or without SOCKS proxies.
   - Hardened LiteLLM version detection to parse strictly from `LiteLLM: Current Version = ...` stdout lines rather than arbitrary stderr text.
+  - Added preflight detection (`check_litellm_a2a_runtime`) in `cam doctor` and `cam start` for LiteLLM 1.114+ missing `a2a-sdk` (`extra-proxy`) `card_resolver` `TypeError`.
 
 ## [0.1.0] - 2026-12-17
 

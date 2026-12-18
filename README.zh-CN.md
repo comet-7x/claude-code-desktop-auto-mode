@@ -29,12 +29,12 @@ Claude Desktop（开启 Server-side Auto mode checks）
 
 本工具默认围绕 **LiteLLM Proxy (`>= 1.108.0` LTS) + Magpie** 主推方案提供全流程自动化，同时内置了一套**零 LiteLLM 依赖的纯 Python Sidecar 引擎**作为轻量备选：
 
-| 对比维度 | 模式 A：`litellm`（主推方案） | 模式 B：`sidecar`（内置纯 Python 引擎） |
-| :--- | :--- | :--- |
-| **工作原理** | 生成并校验 `~/.config/litellm/config.yaml`，托管运行 **LiteLLM Proxy (`>=1.108.0`)** | 轻量 ASGI 代理（`starlette` + `httpx` + `uvicorn`），拦截工具调用并向响应注入 `safeguard_results` |
-| **额外依赖** | 需安装 `litellm[proxy]>=1.108.0`（最低 `1.107.0`） | 无需安装 LiteLLM，开箱即用 |
+| 对比维度           | 模式 A：`litellm`（主推方案）                                                                              | 模式 B：`sidecar`（内置纯 Python 引擎）                                                                                |
+| :----------------- | :----------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------- |
+| **工作原理** | 生成并校验 `~/.config/litellm/config.yaml`，托管运行 **LiteLLM Proxy (`>=1.108.0`)**               | 轻量 ASGI 代理（`starlette` + `httpx` + `uvicorn`），拦截工具调用并向响应注入 `safeguard_results`                |
+| **额外依赖** | 需安装 `litellm[proxy]>=1.108.0`（最低 `1.107.0`）                                                       | 无需安装 LiteLLM，开箱即用                                                                                               |
 | **适用场景** | **正式环境首选** — 与 LiteLLM 上游官方特性完全对齐（含 `safeguards_classifier_prompt` 与 LTS 支持） | **原型验证 / 轻量备选** — 安装体积小，内置确定性硬拒绝规则、默认 fail-closed (`fail_mode: flag`) 与模型别名映射 |
-| **配套能力** | 共享 `cam init`、`cam validate`、`cam doctor`、`cam verify`、`cam service` | 同样享受全套诊断、`launchd` 后台保活与端到端探针 |
+| **配套能力** | 共享 `cam init`、`cam validate`、`cam doctor`、`cam verify`、`cam service`                         | 同样享受全套诊断、`launchd` 后台保活与端到端探针                                                                       |
 
 > **如果你通过 Magpie 接入的是原生 Claude 模型：** 无需引入 LiteLLM 或 Sidecar，只需确保 Magpie 对应路由组（主模型、Fallback 与压缩模型）完整透传 `anthropic-beta`、`safeguards` 与 `safeguard_results`，并重新开启 Server-side Auto mode checks 即可。
 
@@ -51,7 +51,8 @@ Claude Desktop（开启 Server-side Auto mode checks）
 uv tool install /path/to/claude-code-desktop-auto-mode
 
 # 若使用主推的 LiteLLM 引擎，安装 LiteLLM Proxy >= 1.108.0 LTS：
-uv tool install --upgrade "litellm[proxy]>=1.108.0"
+# （注意：LiteLLM 1.114+ 需同时带上 extra-proxy 以包含启动所需的 a2a-sdk）
+uv tool install --upgrade "litellm[proxy,extra-proxy]>=1.108.0"
 litellm --version
 ```
 
@@ -125,14 +126,14 @@ cam verify --both
 
 ## 常用命令一览
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `cam init [--engine litellm\|sidecar]` | 探测 Magpie 模型、生成本地配置并校验分类器名称匹配 |
-| `cam validate` | 离线校验配置文件（检查分类器名称、`openai/` 前缀与超时阈值） |
-| `cam start [--engine litellm\|sidecar]` | 校验配置后在前台启动对应网关引擎 |
-| `cam doctor` | 检查 LiteLLM 版本、配置合法性、Magpie、本地代理、Claude 配置与后台服务状态 |
-| `cam verify [--both] [--model NAME]` | 发送模拟 Auto Mode 工具调用请求，端到端验证 `safeguard_results` 与响应耗时 |
-| `cam claude-config [--fix-settings remove\|enable]` | 检查 `~/.claude/settings.json` 与 `Claude-3p` 配置（修改前自动备份） |
+| 命令                                                      | 说明                                                                            |
+| :-------------------------------------------------------- | :------------------------------------------------------------------------------ |
+| `cam init [--engine litellm\|sidecar]`                   | 探测 Magpie 模型、生成本地配置并校验分类器名称匹配                              |
+| `cam validate`                                          | 离线校验配置文件（检查分类器名称、`openai/` 前缀与超时阈值）                  |
+| `cam start [--engine litellm\|sidecar]`                  | 校验配置后在前台启动对应网关引擎                                                |
+| `cam doctor`                                            | 检查 LiteLLM 版本、配置合法性、Magpie、本地代理、Claude 配置与后台服务状态      |
+| `cam verify [--both] [--model NAME]`                    | 发送模拟 Auto Mode 工具调用请求，端到端验证 `safeguard_results` 与响应耗时    |
+| `cam claude-config [--fix-settings remove\|enable]`      | 检查 `~/.claude/settings.json` 与 `Claude-3p` 配置（修改前自动备份）        |
 | `cam service install\|uninstall\|status\|logs\|print-plist` | 管理 `~/Library/LaunchAgents/io.github.claude-auto-mode.proxy.plist` 后台服务 |
 
 ---

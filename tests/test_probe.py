@@ -13,6 +13,7 @@ import pytest
 from claude_auto_mode.config import SidecarConfig
 from claude_auto_mode.probe import (
     check_configured_proxy_reachability,
+    check_litellm_a2a_runtime,
     check_litellm_installation,
     check_litellm_socksio_support,
     discover_gateway_models,
@@ -77,6 +78,30 @@ def test_check_litellm_socksio_support_and_proxy_reachability(tmp_path: Path) ->
     )
     assert reachable == []
     assert unreachable == ["ALL_PROXY"]
+
+
+def test_check_litellm_a2a_runtime_catches_missing_a2a_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_exe = tmp_path / "litellm"
+    fake_exe.write_text(f"#!{sys.executable}\n", encoding="utf-8")
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=1,
+            stdout="",
+            stderr="TypeError: NoneType takes no arguments",
+        )
+
+    monkeypatch.setattr("claude_auto_mode.probe.subprocess.run", fake_run)
+    assert check_litellm_a2a_runtime(str(fake_exe)) is False
+
+    def fake_ok(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("claude_auto_mode.probe.subprocess.run", fake_ok)
+    assert check_litellm_a2a_runtime(str(fake_exe)) is True
 
 
 @pytest.mark.asyncio

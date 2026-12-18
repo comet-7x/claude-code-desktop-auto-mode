@@ -49,7 +49,8 @@ Using `uv` (recommended):
 uv tool install /path/to/claude-code-desktop-auto-mode
 
 # For the recommended LiteLLM engine, also install LiteLLM Proxy >= 1.108.0:
-uv tool install --upgrade "litellm[proxy]>=1.108.0"
+# (Include `extra-proxy` on 1.114+ so `a2a-sdk` is installed for proxy startup)
+uv tool install --upgrade "litellm[proxy,extra-proxy]>=1.108.0"
 litellm --version
 ```
 
@@ -142,7 +143,7 @@ After `cam doctor` and `cam verify --both` pass:
 - **Data sent to classifier:** When evaluating a tool call, both LiteLLM and the built-in Sidecar send bounded conversation context and up to the first `500` characters of each `tool_result` to your configured classifier model. Pick a trusted provider channel and a fast model so classification stays well below Claude's 30-second timeout.
 - **Security boundary warning (Sidecar):** Prompt-based LLM classification in the built-in Sidecar is **not** equivalent to Anthropic's native safety model and must **not** be relied on as a standalone strong security boundary against prompt injection. The Sidecar applies deterministic hard-deny rules first and defaults to fail-closed `fail_mode: flag` on classifier errors/timeouts, requires a non-empty `master_key` (`allow_unauthenticated` off by default), enforces loopback binding (`allow_non_loopback` off by default), caps request size (`10 MiB`) and concurrency/RPM, and isolates loopback HTTP clients from env proxies.
 - **Secret handling:** Generated config files use `0600` permissions. `cam doctor` and `cam service logs` mask API keys and bearer tokens, and `cam claude-config` never reads or prints encrypted keys from `Claude-3p`.
-- **Proxy env isolation (`socksio` / `ALL_PROXY`):** The toolkit and Sidecar include `httpx[socks]` (`socksio`), and automatically bypass env proxies for loopback targets (`trust_env=False`). When running `cam start --engine litellm` or `cam service install` with loopback-only targets (`127.0.0.1:3425`), proxy variables are auto-stripped/cleared without modifying your shell (`cam doctor` shows `AUTO-ISOLATED`). For non-loopback targets using a SOCKS proxy, `cam doctor` verifies proxy reachability and checks whether LiteLLM's tool environment has `socksio` installed (advising `uv tool install --force --with socksio "litellm[proxy]>=1.108.0"` only if missing).
+- **Proxy env isolation (`socksio` / `ALL_PROXY`):** The toolkit and Sidecar include `httpx[socks]` (`socksio`), and automatically bypass env proxies for loopback targets (`trust_env=False`). When running `cam start --engine litellm` or `cam service install` with loopback-only targets (`127.0.0.1:3425`), proxy variables are auto-stripped/cleared without modifying your shell (`cam doctor` shows `AUTO-ISOLATED`). For non-loopback targets using a SOCKS proxy, `cam doctor` verifies proxy reachability and checks whether LiteLLM's tool environment has `socksio` installed (advising `uv tool install --force --with socksio "litellm[proxy,extra-proxy]>=1.108.0"` only if missing).
 
 ## Development & Code Quality
 

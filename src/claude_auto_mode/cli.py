@@ -53,6 +53,7 @@ from claude_auto_mode.probe import (
     ModelDiscoveryResult,
     SafeguardProbeResult,
     check_configured_proxy_reachability,
+    check_litellm_a2a_runtime,
     check_litellm_installation,
     check_litellm_socksio_support,
     discover_gateway_models,
@@ -429,8 +430,17 @@ def start(
             else f"litellm {status.version_text} is below minimum 1.107.0."
         )
         err_console.print(
-            f"[red]{detail}[/red] "
-            'Upgrade with: [cyan]uv tool install --upgrade "litellm[proxy]>=1.108.0"[/cyan]'
+            f"[red]{detail}[/red] Upgrade with: "
+            '[cyan]uv tool install --upgrade "litellm[proxy,extra-proxy]>=1.108.0"[/cyan]'
+        )
+        raise typer.Exit(code=1)
+
+    if check_litellm_a2a_runtime(status.executable_path) is False:
+        err_console.print(
+            f"[red]LiteLLM {status.version_text} crashed during card_resolver import "
+            "(missing a2a-sdk from litellm[extra-proxy]).[/red]\n"
+            'Fix with: [cyan]uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"[/cyan]\n'
+            "Or run immediately without LiteLLM: [cyan]cam start --engine sidecar[/cyan]"
         )
         raise typer.Exit(code=1)
 
@@ -555,11 +565,21 @@ def doctor(
                 f"{litellm_info.version_text} (1.108.0 LTS recommended)",
             )
         else:
-            table.add_row(
-                "LiteLLM Version",
-                "[green]OK[/green]",
-                f"{litellm_info.version_text} ({litellm_info.executable_path})",
-            )
+            a2a_ok = check_litellm_a2a_runtime(litellm_info.executable_path)
+            if a2a_ok is False:
+                has_failures = True
+                table.add_row(
+                    "LiteLLM Runtime",
+                    "[red]MISSING EXTRA[/red]",
+                    f"{litellm_info.version_text} missing a2a-sdk (card_resolver TypeError). "
+                    'Fix: uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"',
+                )
+            else:
+                table.add_row(
+                    "LiteLLM Version",
+                    "[green]OK[/green]",
+                    f"{litellm_info.version_text} ({litellm_info.executable_path})",
+                )
     else:
         note = (
             f"Installed ({litellm_info.version_text}), not required in sidecar mode"
