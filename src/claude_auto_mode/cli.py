@@ -52,7 +52,9 @@ from claude_auto_mode.constants import (
 from claude_auto_mode.probe import (
     ModelDiscoveryResult,
     SafeguardProbeResult,
+    check_configured_proxy_reachability,
     check_litellm_installation,
+    check_litellm_socksio_support,
     discover_gateway_models,
     verify_safeguard_roundtrip,
 )
@@ -443,11 +445,13 @@ def start(
         )
         sub_env = build_clean_subprocess_env()
     elif not loopback_only and proxy_vars and has_socks_proxy_env():
-        console.print(
-            "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
-            f"({', '.join(proxy_vars)}); keeping proxy env. If startup fails with socksio "
-            'error, run: uv tool install --force --with socksio "litellm[proxy]>=1.108.0"[/yellow]'
-        )
+        socksio_ok = check_litellm_socksio_support(status.executable_path)
+        if socksio_ok is False:
+            console.print(
+                "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
+                f"({', '.join(proxy_vars)}) and socksio is missing in litellm; if startup fails, "
+                'run: uv tool install --force --with socksio "litellm[proxy]>=1.108.0"[/yellow]'
+            )
 
     console.print(
         f"[green]Starting LiteLLM Proxy {status.version_text}[/green] on http://{host}:{port}"
@@ -607,24 +611,43 @@ def doctor(
         if loopback_only:
             table.add_row(
                 "Proxy Environment",
-                "[yellow]ACTION NEEDED[/yellow]",
-                f"PROXY_ENVIRONMENT: proxy env detected ({var_names}); "
-                "use cleaned env for loopback gateway (cam start/service auto-clean)",
-            )
-        elif has_socks_proxy_env():
-            table.add_row(
-                "Proxy Environment",
-                "[yellow]ACTION NEEDED[/yellow]",
-                f"PROXY_ENVIRONMENT: SOCKS proxy env detected ({var_names}) with non-loopback "
-                "targets; ensure socksio is installed "
-                '(uv tool install --force --with socksio "litellm[proxy]>=1.108.0")',
+                "[green]AUTO-ISOLATED[/green]",
+                f"PROXY_ENVIRONMENT: detected ({var_names}); "
+                "auto-bypassed for loopback targets (no action needed)",
             )
         else:
-            table.add_row(
-                "Proxy Environment",
-                "[cyan]INFO[/cyan]",
-                f"Proxy env vars active ({var_names}) for non-loopback targets",
-            )
+            _, unreachable_vars = check_configured_proxy_reachability()
+            if unreachable_vars:
+                has_failures = True
+                table.add_row(
+                    "Proxy Environment",
+                    "[yellow]ACTION NEEDED[/yellow]",
+                    f"PROXY_ENVIRONMENT: unreachable proxy ({', '.join(unreachable_vars)}) "
+                    "for non-loopback targets",
+                )
+            elif chosen_engine == "litellm" and has_socks_proxy_env():
+                socksio_ok = check_litellm_socksio_support(litellm_info.executable_path)
+                if socksio_ok is False:
+                    has_failures = True
+                    table.add_row(
+                        "Proxy Environment",
+                        "[yellow]ACTION NEEDED[/yellow]",
+                        f"PROXY_ENVIRONMENT: SOCKS env ({var_names}) active and litellm lacks "
+                        "socksio; run: uv tool install --force --with socksio "
+                        '"litellm[proxy]>=1.108.0"',
+                    )
+                else:
+                    table.add_row(
+                        "Proxy Environment",
+                        "[green]OK[/green]",
+                        f"PROXY_ENVIRONMENT: proxy ({var_names}) reachable and socksio ready",
+                    )
+            else:
+                table.add_row(
+                    "Proxy Environment",
+                    "[green]OK[/green]",
+                    f"PROXY_ENVIRONMENT: proxy ({var_names}) reachable for non-loopback targets",
+                )
     else:
         table.add_row("Proxy Environment", "[green]OK[/green]", "No proxy env vars detected")
 

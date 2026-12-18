@@ -209,6 +209,7 @@ def test_cli_doctor_reports_proxy_env_names_without_leaking_values(
         ],
     )
     assert "Proxy Environment" in res.output
+    assert "AUTO-ISOLATED" in res.output
     assert "ALL_PROXY" in res.output
     assert "topsecretpass" not in res.output
 

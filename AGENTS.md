@@ -127,8 +127,10 @@ Mandatory workflow:
    uv tool install --force --with socksio "litellm[proxy]>=1.108.0"
    ```
 
-6. `cam doctor` must surface a `Proxy Environment` / `PROXY_ENVIRONMENT` warning/action item when
-   SOCKS or HTTP(S) proxy variables are present (listing variable names only, never values).
+6. `cam doctor` must inspect `Proxy Environment` / `PROXY_ENVIRONMENT` (listing variable names
+   only, never values): show `AUTO-ISOLATED` when targets are loopback (handled automatically
+   by `cam`), and `ACTION NEEDED` only when non-loopback targets face an unreachable proxy port
+   or missing `socksio` in the LiteLLM tool env. (Core `cam` + Sidecar bundle `httpx[socks]`.)
 7. `cam` must parse LiteLLM versions only from the explicit `LiteLLM: Current Version = ...`
    stdout line. Never infer the version from arbitrary stderr text or tracebacks.
 8. After any proxy-related fix, require:

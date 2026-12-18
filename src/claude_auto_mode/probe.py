@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import socket
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
-from claude_auto_mode.config import build_clean_subprocess_env, is_loopback_url
+from claude_auto_mode.config import (
+    PROXY_ENV_VARS,
+    build_clean_subprocess_env,
+    is_loopback_url,
+)
 from claude_auto_mode.constants import (
     CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS,
     MIN_LITELLM_VERSION,
@@ -145,6 +153,77 @@ def check_litellm_installation(executable: str = "litellm") -> LiteLLMStatus:
         meets_minimum=parsed >= MIN_LITELLM_VERSION,
         meets_recommended=parsed >= RECOMMENDED_LITELLM_VERSION,
     )
+
+
+def check_litellm_socksio_support(executable_path: str | None) -> bool | None:
+    """Return True if litellm's Python interpreter can import socksio, False if missing."""
+    if not executable_path:
+        return None
+    exe = Path(executable_path)
+    try:
+        first_line = exe.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first_line.startswith("#!"):
+        return None
+    parts = first_line[2:].strip().split()
+    if not parts:
+        return None
+    python_bin = (
+        shutil.which(parts[1]) if parts[0].endswith("/env") and len(parts) > 1 else parts[0]
+    )
+    if not python_bin:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [python_bin, "-c", "import socksio"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.returncode == 0
+
+
+def check_configured_proxy_reachability(
+    environ: Mapping[str, str] | None = None,
+    *,
+    timeout_seconds: float = 0.4,
+) -> tuple[list[str], list[str]]:
+    """Probe TCP reachability of proxy env vars, returning (reachable_names, unreachable_names)."""
+    env = os.environ if environ is None else environ
+    reachable: list[str] = []
+    unreachable: list[str] = []
+    for name in PROXY_ENV_VARS:
+        raw_val = env.get(name, "").strip()
+        if not raw_val:
+            continue
+        parsed = urlparse(raw_val if "://" in raw_val else f"http://{raw_val}")
+        host = parsed.hostname
+        if not host:
+            unreachable.append(name)
+            continue
+        try:
+            port = parsed.port
+        except ValueError:
+            unreachable.append(name)
+            continue
+        if port is None:
+            scheme = parsed.scheme.lower()
+            if scheme.startswith("socks"):
+                port = 1080
+            elif scheme == "https":
+                port = 443
+            else:
+                port = 80
+        try:
+            with socket.create_connection((host, port), timeout=timeout_seconds):
+                reachable.append(name)
+        except OSError:
+            unreachable.append(name)
+    return reachable, unreachable
 
 
 async def discover_gateway_models(

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+from pathlib import Path
 
 import httpx
 import pytest
 
 from claude_auto_mode.config import SidecarConfig
 from claude_auto_mode.probe import (
+    check_configured_proxy_reachability,
     check_litellm_installation,
+    check_litellm_socksio_support,
     discover_gateway_models,
     parse_litellm_version_output,
     parse_semver,
@@ -59,6 +63,20 @@ def test_check_litellm_installation_ignores_stderr_tracebacks(
     assert status.meets_minimum is False
     assert seen_envs[0] is not None
     assert "ALL_PROXY" not in seen_envs[0]
+
+
+def test_check_litellm_socksio_support_and_proxy_reachability(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "litellm"
+    fake_exe.write_text(f"#!{sys.executable}\nprint('ok')\n", encoding="utf-8")
+    # Our own .venv includes httpx[socks] -> socksio
+    assert check_litellm_socksio_support(str(fake_exe)) is True
+    assert check_litellm_socksio_support(str(tmp_path / "missing")) is None
+
+    reachable, unreachable = check_configured_proxy_reachability(
+        {"ALL_PROXY": "socks5://127.0.0.1:59998"}
+    )
+    assert reachable == []
+    assert unreachable == ["ALL_PROXY"]
 
 
 @pytest.mark.asyncio

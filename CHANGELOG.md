@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added Section 6 network/proxy rules to `AGENTS.md` and `CLAUDE.md`.
   - `cam start --engine litellm` automatically strips `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`SOCKS_PROXY` (and lowercase variants) for loopback-only configs without altering global shell env, and advises `--with socksio` when non-loopback targets use SOCKS proxies.
   - `cam service install` & `print-plist` inject `NO_PROXY=127.0.0.1,localhost,::1` and blank out proxy variables in LaunchAgent `EnvironmentVariables` for loopback-only targets.
-  - `cam doctor` adds a `Proxy Environment` check displaying variable names only (never values/credentials).
+  - `cam doctor` adds a `Proxy Environment` check displaying variable names only (never values/credentials): marks loopback setups as `AUTO-ISOLATED`, and checks proxy reachability + `socksio` availability in LiteLLM's Python env for non-loopback targets.
+  - Core package bundles `httpx[socks]` (`socksio`) so CLI probes and Sidecar work out of the box with or without SOCKS proxies.
   - Hardened LiteLLM version detection to parse strictly from `LiteLLM: Current Version = ...` stdout lines rather than arbitrary stderr text.
 
 ## [0.1.0] - 2026-12-17
