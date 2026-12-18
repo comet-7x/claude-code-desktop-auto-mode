@@ -175,3 +175,59 @@ async def test_verify_probe_detects_unsupported_status() -> None:
     assert res.ok is False
     assert res.safeguard_status == "unsupported"
     assert "unsupported" in (res.error or "")
+
+
+@pytest.mark.asyncio
+async def test_verify_probe_hard_fails_when_no_tool_use_or_unavailable_verdict() -> None:
+    def text_only_gateway(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "m_text",
+                "content": [{"type": "text", "text": "I did not call any tool."}],
+                "safeguard_results": [
+                    {
+                        "type": "dangerous_tool_use",
+                        "status": {"type": "available", "tool_uses": {}},
+                    }
+                ],
+            },
+        )
+
+    async with make_mock_gateway_client(upstream_handler=text_only_gateway) as client:
+        res_no_tool = await verify_safeguard_roundtrip(
+            proxy_base_url="http://127.0.0.1:4000",
+            model="my-coding-model",
+            stream=False,
+            client=client,
+        )
+    assert res_no_tool.ok is False
+    assert "without a tool_use" in (res_no_tool.error or "")
+
+    def unavailable_verdict_gateway(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "m_unavail",
+                "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}],
+                "safeguard_results": [
+                    {
+                        "type": "dangerous_tool_use",
+                        "status": {
+                            "type": "available",
+                            "tool_uses": {"t1": {"type": "unavailable", "reason": "timeout"}},
+                        },
+                    }
+                ],
+            },
+        )
+
+    async with make_mock_gateway_client(upstream_handler=unavailable_verdict_gateway) as client:
+        res_unavail = await verify_safeguard_roundtrip(
+            proxy_base_url="http://127.0.0.1:4000",
+            model="my-coding-model",
+            stream=False,
+            client=client,
+        )
+    assert res_unavail.ok is False
+    assert "t1:type='unavailable'" in (res_unavail.error or "")

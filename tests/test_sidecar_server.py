@@ -327,3 +327,51 @@ async def test_sidecar_upstream_unreachable_returns_502_anthropic_error() -> Non
                 )
     assert resp.status_code == 502
     assert resp.json()["error"]["type"] == "api_connection_error"
+
+
+@pytest.mark.asyncio
+async def test_sidecar_fail_closed_startup_body_limit_rate_limit_and_auth_strip() -> None:
+    with pytest.raises(ValueError, match="MISSING_MASTER_KEY"):
+        create_sidecar_app(SidecarConfig(master_key="", classifier_model="gpt-4o-mini"))
+
+    with pytest.raises(ValueError, match="NON_LOOPBACK_BIND"):
+        create_sidecar_app(
+            SidecarConfig(host="0.0.0.0", master_key="sk-local", classifier_model="gpt-4o-mini")
+        )
+
+    seen_auth_headers: list[str | None] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"data": [{"id": "gpt-5"}]})
+
+    cfg = SidecarConfig(
+        master_key="",
+        allow_unauthenticated=True,
+        classifier_model="gpt-4o-mini",
+        max_request_body_bytes=64,
+        rate_limit_rpm=2,
+    )
+    async with make_mock_gateway_client(upstream_handler=upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                # 1. Strips inbound authorization even when allow_unauthenticated=True
+                ok_resp = await client.get(
+                    "/v1/models", headers={"Authorization": "Bearer secret-client-token"}
+                )
+                assert ok_resp.status_code == 200
+                assert seen_auth_headers == [None]
+
+                # 2. Enforces body size limit (413)
+                big_resp = await client.post(
+                    "/v1/messages",
+                    json={"model": "gpt-5", "messages": [{"role": "user", "content": "X" * 200}]},
+                )
+                assert big_resp.status_code == 413
+
+                # 3. Enforces RPM rate limit (429 on 3rd request)
+                rate_resp = await client.get("/v1/models")
+                assert rate_resp.status_code == 429
+                assert rate_resp.json()["error"]["type"] == "rate_limit_error"

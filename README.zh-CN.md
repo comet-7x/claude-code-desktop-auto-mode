@@ -33,7 +33,7 @@ Claude Desktop（开启 Server-side Auto mode checks）
 | :--- | :--- | :--- |
 | **工作原理** | 生成并校验 `~/.config/litellm/config.yaml`，托管运行 **LiteLLM Proxy (`>=1.108.0`)** | 轻量 ASGI 代理（`starlette` + `httpx` + `uvicorn`），拦截工具调用并向响应注入 `safeguard_results` |
 | **额外依赖** | 需安装 `litellm[proxy]>=1.108.0`（最低 `1.107.0`） | 无需安装 LiteLLM，开箱即用 |
-| **适用场景** | 与 LiteLLM 上游官方特性完全对齐（含 `safeguards_classifier_prompt` 等调优项） | 追求极简安装体积、模型别名映射或失败闭环拦截（`fail_mode: flag`） |
+| **适用场景** | **正式环境首选** — 与 LiteLLM 上游官方特性完全对齐（含 `safeguards_classifier_prompt` 与 LTS 支持） | **原型验证 / 轻量备选** — 安装体积小，内置确定性硬拒绝规则、默认 fail-closed (`fail_mode: flag`) 与模型别名映射 |
 | **配套能力** | 共享 `cam init`、`cam validate`、`cam doctor`、`cam verify`、`cam service` | 同样享受全套诊断、`launchd` 后台保活与端到端探针 |
 
 > **如果你通过 Magpie 接入的是原生 Claude 模型：** 无需引入 LiteLLM 或 Sidecar，只需确保 Magpie 对应路由组（主模型、Fallback 与压缩模型）完整透传 `anthropic-beta`、`safeguards` 与 `safeguard_results`，并重新开启 Server-side Auto mode checks 即可。
@@ -93,7 +93,7 @@ cam service status
 ### 4. 配置 Claude Desktop 与 `~/.claude/settings.json`
 
 1. 点击 Mac 顶部菜单栏 **Developer → Configure Third-Party Inference…**。
-2. 将 **Gateway URL** 从 `http://127.0.0.1:3425` 改为 `http://127.0.0.1:4000`。
+2. 将 **Gateway URL** 从 `http://127.0.0.1:3425` 改为 `http://127.0.0.1:4000`（注意**不要带 `/v1`**）。
 3. 在 **API Key** 填入 `cam init` 生成的 `master_key`。
 4. 重新开启 **Server-side Auto mode checks**（`inferenceGatewayAutoModeServerChecks` 设为 `true`）。
 5. 清理 `~/.claude/settings.json` 中残留的 `"CLAUDE_CODE_AUTO_MODE_SERVER": "0"`（自动先生成时间戳备份）：
@@ -109,7 +109,17 @@ cam doctor
 cam verify --both
 ```
 
-> **注意：** 首轮工具调用完成之前，Claude Desktop 的 `/status` 可能默认显示 `Auto mode server: Enabled`；只有完成实际工具调用回合后依然显示 `Enabled` 才代表真正生效。`cam verify --both` 会直接发送带有 `dangerous-tool-use-2026-09-03` 请求头与 `Read` 工具定义的流式 SSE 和非流式请求，核验返回的 `safeguard_results` 状态与延迟。
+> **注意：** 首轮工具调用完成之前，Claude Desktop 的 `/status` 可能默认显示 `Auto mode server: Enabled`；只有完成实际工具调用回合后依然显示 `Enabled` 才代表真正生效。`cam verify --both` 会发送带有 `dangerous-tool-use-2026-09-03` 请求头与 `Read` 工具定义的流式 SSE 和非流式请求，**必须**真实产生 `tool_use` 且每个 `tool_use` 都获得 `evaluated` 判定与 `status=available` 才算通过。
+
+### 上线前实盘最终验收清单
+
+`cam doctor` 与 `cam verify --both` 通过后，建议按以下顺序在真实 Claude Desktop 中做一次最终验收：
+
+1. 重启 Claude Desktop 后，在 **Code** 标签页新建一个 **Auto mode** 会话。
+2. 下发一次真实文件编辑或命令调用任务并观察：
+   - 连续等待约 5 分钟不弹出内置检查停用提示或强制 `Continue` 卡片；
+   - 工具调用回合结束后输入 `/status`，`Auto mode server` 仍保持启用状态；
+   - 网关日志中每次工具调用均包含 `status=available`、`evaluated` 判定结果，且单次评估耗时低于 30 秒。
 
 ---
 
@@ -130,6 +140,7 @@ cam verify --both
 ## 注意事项
 
 - **上下文与隐私：** 分类器评估每次工具调用时，会将近期对话上下文及工具输出前 `500` 个字符发送给 `safeguards_classifier_model`（或侧车 `classifier.model`），请选择可信的数据渠道。
+- **安全边界说明（Sidecar）：** 内置 Sidecar 的提示词 LLM 分类并非 Anthropic 原生安全分类器的等价替代品，**不能单独作为防提示词注入的强安全边界**。Sidecar 会在调用 LLM 前优先执行确定性硬拒绝规则，并在分类失败/超时时默认采用 fail-closed 的 `fail_mode: flag`；同时默认强制校验非空 `master_key`、默认拒绝绑定非回环地址、限制请求体体积（`10 MiB`）与并发/速率，并为回环上游独立绕过系统代理环境变量。
 - **超时控制：** 分类器单次评估需控制在 `30` 秒内（侧车默认 `25` 秒超时），建议选用响应速度较快的模型担任分类器。
 - **密钥安全：** 生成的配置文件权限自动设为 `0600`，`cam doctor` 与 `cam service logs` 会自动对 Bearer Token 与 `sk-` 密钥脱敏，且 `cam claude-config` 不会读取或打印 `Claude-3p` 中的加密密钥。
 

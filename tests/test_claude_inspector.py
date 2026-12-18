@@ -7,6 +7,7 @@ import plistlib
 from pathlib import Path
 
 from claude_auto_mode.claude_inspector import (
+    assess_desktop_gateway_url,
     fix_claude_code_settings,
     inspect_claude_code_settings,
     inspect_claude_desktop_3p,
@@ -74,3 +75,31 @@ def test_inspect_claude_desktop_3p_and_mdm(tmp_path: Path) -> None:
     assert report.server_checks_enabled is False
     assert report.managed_plist_present is True
     assert report.managed_server_checks is True
+    assert report.parse_errors == []
+
+    assert assess_desktop_gateway_url(None, expected_proxy_url="http://127.0.0.1:4000")[0] is False
+    assert (
+        assess_desktop_gateway_url(
+            "http://127.0.0.1:3425", expected_proxy_url="http://127.0.0.1:4000"
+        )[0]
+        is False
+    )
+    assert (
+        assess_desktop_gateway_url(
+            "http://127.0.0.1:4000/v1", expected_proxy_url="http://127.0.0.1:4000"
+        )[0]
+        is False
+    )
+    assert assess_desktop_gateway_url(
+        "http://127.0.0.1:4000", expected_proxy_url="http://127.0.0.1:4000"
+    ) == (True, None)
+
+
+def test_inspect_claude_desktop_3p_records_parse_errors(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "Claude-3p" / "configLibrary"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "_meta.json").write_text("{not-json", encoding="utf-8")
+    (cfg_dir / "broken.json").write_text("{also-broken", encoding="utf-8")
+
+    report = inspect_claude_desktop_3p(cfg_dir, managed_plist=tmp_path / "absent.plist")
+    assert len(report.parse_errors) == 2

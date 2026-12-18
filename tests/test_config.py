@@ -76,18 +76,45 @@ def test_sidecar_config_yaml_roundtrip_and_permissions(tmp_path: Path) -> None:
     assert validate_sidecar_config(loaded) == []
 
 
-def test_validate_sidecar_warns_on_high_timeout_and_non_loopback() -> None:
+def test_validate_litellm_rejects_empty_master_key_and_warns_claude_name() -> None:
+    raw = {
+        "model_list": [
+            {
+                "model_name": "claude-proxy",
+                "litellm_params": {
+                    "model": "openai/gpt-5",
+                    "api_base": "http://127.0.0.1:3425/v1",
+                    "api_key": "k",
+                },
+            }
+        ],
+        "general_settings": {
+            "master_key": "",
+            "safeguards_classifier_model": "claude-proxy",
+        },
+    }
+    issues = validate_litellm_config(raw)
+    by_code = {i.code: i.severity for i in issues}
+    assert by_code["MISSING_MASTER_KEY"] == "error"
+    assert by_code["CLAUDE_NAME_SKIPS_CLASSIFIER"] == "warning"
+
+
+def test_validate_sidecar_enforces_fail_closed_auth_urls_and_loopback() -> None:
     cfg = SidecarConfig(
         host="0.0.0.0",
         port=4000,
         master_key="",
+        upstream_base_url="http://",
         classifier_model="gpt-4o-mini",
         classifier_timeout_seconds=35.0,
+        fail_mode="unavailable",
     )
-    codes = {i.code for i in validate_sidecar_config(cfg)}
-    assert "TIMEOUT_EXCEEDS_CLIENT_BUDGET" in codes
-    assert "NON_LOOPBACK_BIND" in codes
-    assert "MISSING_MASTER_KEY" in codes
+    by_code = {i.code: i.severity for i in validate_sidecar_config(cfg)}
+    assert by_code["TIMEOUT_EXCEEDS_CLIENT_BUDGET"] == "warning"
+    assert by_code["NON_LOOPBACK_BIND"] == "error"
+    assert by_code["MISSING_MASTER_KEY"] == "error"
+    assert by_code["INVALID_URL"] == "error"
+    assert by_code["FAIL_OPEN_UNAVAILABLE"] == "warning"
 
 
 def test_helpers_mask_and_normalize() -> None:

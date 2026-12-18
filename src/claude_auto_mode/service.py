@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from claude_auto_mode.config import EngineType
+from claude_auto_mode.config import EngineType, load_yaml_file, validate_engine_config
 from claude_auto_mode.constants import (
     DEFAULT_HOST,
     DEFAULT_LAUNCH_AGENTS_DIR,
@@ -149,11 +149,19 @@ def install_launch_agent(
     logs_dir: Path = DEFAULT_LOGS_DIR,
     load_now: bool = True,
 ) -> Path:
-    """Write the LaunchAgent plist and optionally bootstrap it into launchd."""
+    """Validate config, write the LaunchAgent plist, and optionally bootstrap it into launchd."""
     if sys.platform != "darwin":
         raise RuntimeError("macOS LaunchAgent management is only supported on Darwin/macOS.")
 
-    cmd = resolve_engine_command(engine=engine, config_path=config_path, host=host, port=port)
+    expanded_cfg = config_path.expanduser()
+    raw = load_yaml_file(expanded_cfg)
+    issues = validate_engine_config(engine, raw, host_override=host, port_override=port)
+    errors = [issue for issue in issues if issue.severity == "error"]
+    if errors:
+        joined = "; ".join(f"{e.code}: {e.message}" for e in errors)
+        raise ValueError(f"Refusing to install LaunchAgent with invalid config: {joined}")
+
+    cmd = resolve_engine_command(engine=engine, config_path=expanded_cfg, host=host, port=port)
     expanded_logs = logs_dir.expanduser()
     expanded_logs.mkdir(parents=True, exist_ok=True)
 

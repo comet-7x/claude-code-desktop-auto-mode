@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from claude_auto_mode.constants import (
     CLAUDE_AUTO_MODE_SERVER_ENV_KEY,
@@ -45,7 +46,51 @@ class ClaudeDesktop3pReport:
     server_checks_enabled: bool | None = None
     managed_plist_present: bool = False
     managed_server_checks: bool | None = None
+    parse_errors: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+
+
+def assess_desktop_gateway_url(
+    gateway_url: str | None,
+    *,
+    expected_proxy_url: str,
+) -> tuple[bool, str | None]:
+    """Verify whether Claude Desktop's configured gateway URL matches expected_proxy_url."""
+    if not gateway_url:
+        return (
+            False,
+            f"Cannot confirm gateway URL points to {expected_proxy_url} "
+            "(missing or encrypted in Claude-3p profile)",
+        )
+
+    parsed = urlparse(gateway_url.strip())
+    expected = urlparse(expected_proxy_url.strip())
+    path = parsed.path.rstrip("/")
+
+    if ":3425" in gateway_url or parsed.port == 3425:
+        return (False, f"gateway_url={gateway_url} still points to Magpie (:3425)")
+    if path.endswith("/v1"):
+        return (
+            False,
+            f"gateway_url={gateway_url} includes '/v1' "
+            f"(Claude Desktop expects {expected_proxy_url} without /v1)",
+        )
+
+    actual_host = (parsed.hostname or "").lower()
+    expected_host = (expected.hostname or "").lower()
+    loopback = {"127.0.0.1", "localhost", "::1"}
+    hosts_match = actual_host == expected_host or (
+        actual_host in loopback and expected_host in loopback
+    )
+    actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    expected_port = expected.port or (443 if expected.scheme == "https" else 80)
+
+    if parsed.scheme != expected.scheme or not hosts_match or actual_port != expected_port:
+        return (
+            False,
+            f"gateway_url={gateway_url} does not match expected proxy {expected_proxy_url}",
+        )
+    return (True, None)
 
 
 def inspect_claude_code_settings(
@@ -179,6 +224,7 @@ def inspect_claude_desktop_3p(
 ) -> ClaudeDesktop3pReport:
     """Inspect macOS Claude Desktop Third-Party Inference configuration safely (read-only)."""
     notes: list[str] = []
+    parse_errors: list[str] = []
     managed_present = managed_plist.exists()
     managed_checks: bool | None = None
 
@@ -191,10 +237,10 @@ def inspect_claude_desktop_3p(
             notes.append(
                 f"Managed MDM plist detected at {managed_plist}; MDM overrides local 3P profiles."
             )
-        except OSError as exc:
-            notes.append(
-                f"Managed MDM plist exists at {managed_plist} but could not be read: {exc}"
-            )
+        except (OSError, plistlib.InvalidFileException) as exc:
+            err = f"Managed MDM plist exists at {managed_plist} but could not be read: {exc}"
+            parse_errors.append(err)
+            notes.append(err)
 
     expanded_dir = config_dir.expanduser()
     if not expanded_dir.exists():
@@ -203,6 +249,7 @@ def inspect_claude_desktop_3p(
             exists=False,
             managed_plist_present=managed_present,
             managed_server_checks=managed_checks,
+            parse_errors=parse_errors,
             notes=notes,
         )
 
@@ -216,7 +263,9 @@ def inspect_claude_desktop_3p(
                 if isinstance(candidate, str) and candidate.strip():
                     active_id = candidate.strip()
         except (OSError, json.JSONDecodeError) as exc:
-            notes.append(f"Could not parse {meta_path.name}: {exc}")
+            err = f"Could not parse {meta_path.name}: {exc}"
+            parse_errors.append(err)
+            notes.append(err)
 
     profile_path: Path | None = None
     if active_id:
@@ -245,7 +294,9 @@ def inspect_claude_desktop_3p(
             if isinstance(raw_checks, bool):
                 server_checks = raw_checks
         except (OSError, json.JSONDecodeError) as exc:
-            notes.append(f"Could not read 3P profile {profile_path.name}: {exc}")
+            err = f"Could not read 3P profile {profile_path.name}: {exc}"
+            parse_errors.append(err)
+            notes.append(err)
 
     return ClaudeDesktop3pReport(
         config_dir=expanded_dir,
@@ -256,5 +307,6 @@ def inspect_claude_desktop_3p(
         server_checks_enabled=server_checks,
         managed_plist_present=managed_present,
         managed_server_checks=managed_checks,
+        parse_errors=parse_errors,
         notes=notes,
     )

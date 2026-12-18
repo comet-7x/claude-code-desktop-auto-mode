@@ -17,7 +17,10 @@ from claude_auto_mode.constants import (
     DEFAULT_LITELLM_CONFIG_PATH,
     DEFAULT_MAGPIE_BASE_URL,
     DEFAULT_MAGPIE_OPENAI_BASE_URL,
+    DEFAULT_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_MAX_REQUEST_BODY_BYTES,
     DEFAULT_PROXY_PORT,
+    DEFAULT_RATE_LIMIT_RPM,
     DEFAULT_SIDECAR_CONFIG_PATH,
     DEFAULT_TOOL_RESULT_CHAR_LIMIT,
     DEFAULT_TRANSCRIPT_CHAR_BUDGET,
@@ -35,10 +38,51 @@ def generate_master_key(prefix: str = "sk-local-cam") -> str:
     return f"{prefix}-{secrets.token_urlsafe(24)}"
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return True when host is an explicit loopback host."""
+    return host.strip().lower() in {"127.0.0.1", "localhost", "::1"}
+
+
 def is_loopback_url(url: str) -> bool:
     """Return True when url targets a loopback host (safe to bypass HTTP/SOCKS env proxies)."""
     host = (urlparse(url).hostname or "").lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
+    return is_loopback_host(host)
+
+
+def validate_http_url(url: str, *, field_name: str) -> list[ValidationIssue]:
+    """Validate that url is a syntactically valid http(s) URL with host and valid port."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    issues: list[ValidationIssue] = []
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_URL",
+                message=f"{field_name} must be a valid http:// or https:// URL with a host.",
+            )
+        )
+        return issues
+    try:
+        port = parsed.port
+    except ValueError:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_URL_PORT",
+                message=f"{field_name} specifies an invalid port.",
+            )
+        )
+        return issues
+    if port is not None and not (1 <= port <= 65535):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_URL_PORT",
+                message=f"{field_name} port must be between 1 and 65535.",
+            )
+        )
+    return issues
 
 
 def mask_secret(value: str | None) -> str:
@@ -95,18 +139,32 @@ class SidecarConfig:
     transcript_char_budget: int = DEFAULT_TRANSCRIPT_CHAR_BUDGET
     transcript_entry_char_limit: int = DEFAULT_TRANSCRIPT_ENTRY_CHAR_LIMIT
     upstream_safeguards_mode: UpstreamSafeguardsMode = "strip"
-    fail_mode: ClassifierFailMode = "unavailable"
+    fail_mode: ClassifierFailMode = "flag"
+    allow_unauthenticated: bool = False
+    allow_non_loopback: bool = False
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
+    max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
+    rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM
     custom_policy_prompt: str | None = None
     model_aliases: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain YAML-friendly dictionary."""
+        server_dict: dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "master_key": self.master_key,
+            "max_request_body_bytes": self.max_request_body_bytes,
+            "max_concurrent_requests": self.max_concurrent_requests,
+            "rate_limit_rpm": self.rate_limit_rpm,
+        }
+        if self.allow_unauthenticated:
+            server_dict["allow_unauthenticated"] = True
+        if self.allow_non_loopback:
+            server_dict["allow_non_loopback"] = True
+
         data: dict[str, Any] = {
-            "server": {
-                "host": self.host,
-                "port": self.port,
-                "master_key": self.master_key,
-            },
+            "server": server_dict,
             "upstream": {
                 "base_url": self.upstream_base_url.rstrip("/"),
                 "api_key": self.upstream_api_key,
@@ -149,7 +207,7 @@ class SidecarConfig:
         if safeguards_mode not in ("strip", "passthrough"):
             raise ValueError("upstream.safeguards_mode must be 'strip' or 'passthrough'")
 
-        fail_mode = str(classifier.get("fail_mode", "unavailable"))
+        fail_mode = str(classifier.get("fail_mode", "flag"))
         if fail_mode not in ("unavailable", "flag"):
             raise ValueError("classifier.fail_mode must be 'unavailable' or 'flag'")
 
@@ -158,6 +216,15 @@ class SidecarConfig:
             host=str(server.get("host", DEFAULT_HOST)),
             port=int(server.get("port", DEFAULT_PROXY_PORT)),
             master_key=str(server.get("master_key", "")),
+            allow_unauthenticated=bool(server.get("allow_unauthenticated", False)),
+            allow_non_loopback=bool(server.get("allow_non_loopback", False)),
+            max_request_body_bytes=int(
+                server.get("max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES)
+            ),
+            max_concurrent_requests=int(
+                server.get("max_concurrent_requests", DEFAULT_MAX_CONCURRENT_REQUESTS)
+            ),
+            rate_limit_rpm=int(server.get("rate_limit_rpm", DEFAULT_RATE_LIMIT_RPM)),
             upstream_base_url=str(upstream.get("base_url", DEFAULT_MAGPIE_BASE_URL)).rstrip("/"),
             upstream_api_key=str(upstream.get("api_key", "")),
             classifier_base_url=str(
@@ -300,7 +367,12 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
             continue
 
         model_ref = params.get("model")
-        api_base = str(params.get("api_base", ""))
+        raw_api_base = params.get("api_base")
+        api_base = str(raw_api_base or "")
+        if raw_api_base is not None:
+            issues.extend(
+                validate_http_url(api_base, field_name=f"model_list[{idx}].litellm_params.api_base")
+            )
         if not isinstance(model_ref, str) or not model_ref.strip():
             issues.append(
                 ValidationIssue(
@@ -309,18 +381,31 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
                     message=f"model_list[{idx}].litellm_params.model is required.",
                 )
             )
-        elif ":3425" in api_base and "/" not in model_ref:
-            issues.append(
-                ValidationIssue(
-                    severity="warning",
-                    code="MISSING_OPENAI_PREFIX",
-                    message=(
-                        f"Model '{model_ref}' targets Magpie ({api_base}) without 'openai/' "
-                        "prefix; OpenAI-compatible Magpie endpoints normally require "
-                        "'openai/<model_id>'."
-                    ),
+        else:
+            if ":3425" in api_base and "/" not in model_ref:
+                issues.append(
+                    ValidationIssue(
+                        severity="warning",
+                        code="MISSING_OPENAI_PREFIX",
+                        message=(
+                            f"Model '{model_ref}' targets Magpie ({api_base}) without 'openai/' "
+                            "prefix; OpenAI-compatible Magpie endpoints normally require "
+                            "'openai/<model_id>'."
+                        ),
+                    )
                 )
-            )
+            if isinstance(name, str) and "claude" in name.lower() and ":3425" in api_base:
+                issues.append(
+                    ValidationIssue(
+                        severity="warning",
+                        code="CLAUDE_NAME_SKIPS_CLASSIFIER",
+                        message=(
+                            f"model_name '{name}' contains 'claude' while targeting Magpie "
+                            f"({api_base}). LiteLLM skips safeguards_classifier_model for "
+                            "models containing 'claude'; rename model_name (e.g. my-coding-model)."
+                        ),
+                    )
+                )
 
     general = raw.get("general_settings")
     if not isinstance(general, dict):
@@ -361,11 +446,10 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
     if not isinstance(master_key, str) or not master_key.strip():
         issues.append(
             ValidationIssue(
-                severity="warning",
+                severity="error",
                 code="MISSING_MASTER_KEY",
                 message=(
-                    "general_settings.master_key is not set; "
-                    "proxy endpoints will be unauthenticated."
+                    "general_settings.master_key is required; refusing unauthenticated proxy."
                 ),
             )
         )
@@ -397,23 +481,8 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
             )
         )
 
-    if not cfg.upstream_base_url.startswith(("http://", "https://")):
-        issues.append(
-            ValidationIssue(
-                severity="error",
-                code="INVALID_UPSTREAM_URL",
-                message="upstream.base_url must start with http:// or https://.",
-            )
-        )
-
-    if not cfg.classifier_base_url.startswith(("http://", "https://")):
-        issues.append(
-            ValidationIssue(
-                severity="error",
-                code="INVALID_CLASSIFIER_URL",
-                message="classifier.base_url must start with http:// or https://.",
-            )
-        )
+    issues.extend(validate_http_url(cfg.upstream_base_url, field_name="upstream.base_url"))
+    issues.extend(validate_http_url(cfg.classifier_base_url, field_name="classifier.base_url"))
 
     if not cfg.classifier_model.strip():
         issues.append(
@@ -445,25 +514,73 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
             )
         )
 
-    if not cfg.master_key.strip():
+    if cfg.fail_mode == "unavailable":
         issues.append(
             ValidationIssue(
                 severity="warning",
-                code="MISSING_MASTER_KEY",
+                code="FAIL_OPEN_UNAVAILABLE",
                 message=(
-                    "server.master_key is empty; local proxy will accept requests without auth."
+                    "classifier.fail_mode='unavailable' skips verdicts on classifier failures; "
+                    "'flag' is recommended for fail-closed protection."
                 ),
             )
         )
 
-    if cfg.host not in ("127.0.0.1", "localhost", "::1"):
+    if cfg.max_request_body_bytes <= 0:
         issues.append(
             ValidationIssue(
-                severity="warning",
-                code="NON_LOOPBACK_BIND",
+                severity="error",
+                code="INVALID_BODY_LIMIT",
+                message="server.max_request_body_bytes must be greater than 0.",
+            )
+        )
+
+    if cfg.max_concurrent_requests <= 0:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_CONCURRENCY_LIMIT",
+                message="server.max_concurrent_requests must be greater than 0.",
+            )
+        )
+
+    if cfg.rate_limit_rpm < 0:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_RATE_LIMIT",
+                message="server.rate_limit_rpm must be >= 0 (0 disables RPM limiting).",
+            )
+        )
+
+    if not cfg.master_key.strip():
+        issues.append(
+            ValidationIssue(
+                severity="warning" if cfg.allow_unauthenticated else "error",
+                code="UNAUTHENTICATED_ALLOWED"
+                if cfg.allow_unauthenticated
+                else "MISSING_MASTER_KEY",
                 message=(
-                    f"server.host is '{cfg.host}' (non-loopback); ensure master_key is strong "
-                    "and firewall rules restrict access."
+                    "server.allow_unauthenticated=true permits unauthenticated local requests."
+                    if cfg.allow_unauthenticated
+                    else "server.master_key is required (fail-closed)."
+                ),
+            )
+        )
+
+    if not is_loopback_host(cfg.host):
+        issues.append(
+            ValidationIssue(
+                severity="warning" if cfg.allow_non_loopback else "error",
+                code="NON_LOOPBACK_ALLOWED" if cfg.allow_non_loopback else "NON_LOOPBACK_BIND",
+                message=(
+                    f"server.host is '{cfg.host}' with allow_non_loopback=true; "
+                    "ensure strong master_key and firewall rules."
+                    if cfg.allow_non_loopback
+                    else (
+                        f"server.host '{cfg.host}' is non-loopback; "
+                        "refusing to bind without server.allow_non_loopback=true."
+                    )
                 ),
             )
         )
@@ -498,3 +615,42 @@ def default_config_path(engine: EngineType) -> Path:
     if engine == "litellm":
         return DEFAULT_LITELLM_CONFIG_PATH.expanduser()
     return DEFAULT_SIDECAR_CONFIG_PATH.expanduser()
+
+
+def validate_engine_config(
+    engine: EngineType,
+    raw: dict[str, Any],
+    *,
+    host_override: str | None = None,
+    port_override: int | None = None,
+) -> list[ValidationIssue]:
+    """Validate raw config mapping for the requested engine, applying optional CLI host/port."""
+    if engine == "litellm":
+        issues = validate_litellm_config(raw)
+        if host_override is not None and not is_loopback_host(host_override):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="NON_LOOPBACK_BIND",
+                    message=(
+                        f"Host '{host_override}' is non-loopback; "
+                        "refusing to expose LiteLLM proxy beyond loopback."
+                    ),
+                )
+            )
+        if port_override is not None and not (1 <= port_override <= 65535):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="INVALID_PORT",
+                    message=f"Port must be between 1 and 65535, got {port_override}.",
+                )
+            )
+        return issues
+
+    cfg = SidecarConfig.from_dict(raw)
+    if host_override is not None:
+        cfg.host = host_override
+    if port_override is not None:
+        cfg.port = port_override
+    return validate_sidecar_config(cfg)

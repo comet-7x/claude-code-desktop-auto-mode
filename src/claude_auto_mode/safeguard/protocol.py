@@ -54,6 +54,17 @@ class ToolVerdict:
         return payload
 
 
+_ALLOWED_CLASSIFIER_CONTEXT_KEYS = (
+    "permission_mode",
+    "platform",
+    "live_cwd",
+    "home_dir",
+    "trusted_directories",
+    "rules",
+    "auto_mode",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class SafeguardRequestContext:
     """Extracted safeguard metadata from an incoming /v1/messages request."""
@@ -62,6 +73,7 @@ class SafeguardRequestContext:
     permission_mode: str = "auto"
     has_beta_header: bool = False
     has_safeguards_body: bool = False
+    classifier_context: dict[str, Any] = field(default_factory=dict)
 
 
 def parse_beta_header(header_value: str | None) -> list[str]:
@@ -83,6 +95,7 @@ def inspect_safeguard_request(
     safeguards = body.get("safeguards")
     has_body = False
     permission_mode = "auto"
+    sanitized_ctx: dict[str, Any] = {}
 
     if isinstance(safeguards, list):
         for entry in safeguards:
@@ -91,8 +104,12 @@ def inspect_safeguard_request(
             if entry.get("type") == SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
                 has_body = True
                 ctx = entry.get("classifier_context")
-                if isinstance(ctx, dict) and isinstance(ctx.get("permission_mode"), str):
-                    permission_mode = ctx["permission_mode"]
+                if isinstance(ctx, dict):
+                    for key in _ALLOWED_CLASSIFIER_CONTEXT_KEYS:
+                        if key in ctx and ctx[key] is not None:
+                            sanitized_ctx[key] = ctx[key]
+                    if isinstance(ctx.get("permission_mode"), str):
+                        permission_mode = ctx["permission_mode"]
                 break
 
     return SafeguardRequestContext(
@@ -100,6 +117,7 @@ def inspect_safeguard_request(
         permission_mode=permission_mode,
         has_beta_header=has_beta,
         has_safeguards_body=has_body,
+        classifier_context=sanitized_ctx,
     )
 
 

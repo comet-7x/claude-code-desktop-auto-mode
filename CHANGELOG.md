@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security & Reliability Hardening
+
+- **Fail-closed `cam verify` probe**: require at least one emitted `tool_use` block and a valid `evaluated` verdict (`not_flagged` or `flagged`) for every tool call instead of warning on missing evaluations.
+- **Fail-closed Sidecar defaults & startup validation**: default `classifier.fail_mode` to `flag`, require non-empty `master_key` and loopback binding by default (`allow_unauthenticated` and `allow_non_loopback` opt-in only), validate config inside `serve-sidecar` and `install_launch_agent`, and strip inbound client `x-api-key` / `Authorization` headers unconditionally before forwarding upstream.
+- **Sidecar resource & proxy isolation**: enforce bounded request body size (`10 MiB`, HTTP `413`), concurrency and RPM rate limits (HTTP `429`), strict HTTP(S) URL syntax/port checks, and separate `upstream` / `classifier` `httpx.AsyncClient` proxy-env isolation for loopback hosts.
+- **Deterministic pre-classifier rules**: added prompt-injection-immune hard-deny patterns in `safeguard/rules.py` evaluated prior to LLM calls.
+- **Stricter `cam doctor` inspection**: treat unreadable/malformed Claude Desktop 3P configs, `:3425` or `/v1` gateway URLs, and unconfirmed `127.0.0.1:4000` setups as `ACTION NEEDED`, while treating unset `inferenceGatewayAutoModeServerChecks` as enabled-by-default only when `:4000` is confirmed.
+- **LiteLLM config lint**: warn when `model_name` contains `claude` against Magpie `:3425` (as LiteLLM skips local classification for `claude*` model names).
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

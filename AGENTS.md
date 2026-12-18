@@ -58,22 +58,26 @@ Keep modules small, single-purpose, and cleanly separated:
 | `src/claude_auto_mode/claude_inspector.py` | Safe inspection of `~/.claude/settings.json` (with `.bak` backups) and read-only inspection of `Claude-3p` / MDM plists |
 | `src/claude_auto_mode/service.py` | Command resolution, macOS `launchd` LaunchAgent lifecycle, and secret-redacted log tailing |
 | `src/claude_auto_mode/safeguard/protocol.py` | `anthropic-beta` parsing, `safeguard_results` builders, and chunk-safe SSE `message_delta` accumulator |
-| `src/claude_auto_mode/safeguard/classifier.py` | Bounded transcript builder (`500`-char `tool_result` cap) and async OpenAI/Anthropic safeguard classifier client |
-| `src/claude_auto_mode/safeguard/server.py` | Pure-Python Starlette + httpx + Uvicorn ASGI Sidecar Proxy |
+| `src/claude_auto_mode/safeguard/classifier.py` | Deterministic pre-filter + bounded transcript builder (`500`-char `tool_result` cap) and async classifier client |
+| `src/claude_auto_mode/safeguard/rules.py` | Prompt-injection-immune deterministic hard-deny rules evaluated prior to LLM calls |
+| `src/claude_auto_mode/safeguard/server.py` | Pure-Python Starlette + httpx + Uvicorn ASGI Sidecar Proxy (fail-closed auth, body/rate limits) |
 | `src/claude_auto_mode/cli.py` | Typer CLI (`claude-auto-mode` / `cam`) |
 
 ---
 
 ## 4. Security & Privacy Rules (Mandatory)
 
-1. **Loopback Proxy Isolation:** Any `httpx.AsyncClient` targeting loopback (`127.0.0.1`, `localhost`, `::1`) must set `trust_env=False` via `is_loopback_url(...)` so user `HTTP_PROXY` / `ALL_PROXY` (e.g., local SOCKS proxies) never hijack or break local Magpie/LiteLLM traffic.
-2. **Secret Protection:**
+1. **Loopback Proxy Isolation:** Upstream and classifier `httpx.AsyncClient` instances evaluate `trust_env=not is_loopback_url(...)` independently so loopback targets (`127.0.0.1`, `localhost`, `::1`) never route through user `HTTP_PROXY` / `ALL_PROXY` env vars even when the peer endpoint is remote.
+2. **Fail-Closed Auth & Bind Policy:** Both engines require non-empty `master_key` unless `allow_unauthenticated=true` is explicitly configured; Sidecar refuses non-loopback hosts without `allow_non_loopback=true`, strips inbound client auth headers unconditionally before forwarding upstream, enforces `max_request_body_bytes` (`413`) and concurrency/RPM limits (`429`), and validates configs inside `serve-sidecar` and `install_launch_agent`.
+3. **Secret Protection:**
    - Write generated configs containing `master_key` or `api_key` with `0600` permissions (`write_yaml_file`).
    - Mask secrets in diagnostic summaries (`mask_secret`) and redact tokens/keys in log output (`redact_secrets`).
    - Never decrypt, read, or print encrypted API keys stored in `~/Library/Application Support/Claude-3p/`.
-   - Strip client `master_key` headers before forwarding upstream.
-3. **Untrusted LLM/Tool Payloads:** In `classifier.py`, always wrap conversation history and tool arguments inside `<untrusted_transcript>` / `<untrusted_tool_calls>` delimiters and validate classifier verdicts against `{"not_flagged", "flagged"}`.
-4. **No Destructive Edits Without Backups:** Always create a timestamped `.bak` copy before modifying `~/.claude/settings.json`.
+4. **Classifier Safety Boundaries:**
+   - Sidecar defaults to `fail_mode: flag` (fail-closed on timeout/error) and applies deterministic hard-deny rules (`rules.py`) before any LLM call.
+   - Always wrap untrusted conversation history and tool arguments inside `<untrusted_transcript>` / `<untrusted_tool_calls>` delimiters and validate LLM verdicts against `{"not_flagged", "flagged"}`.
+   - Prompt-based LLM classification is **not** a standalone strong security boundary; treat Sidecar as a prototype/fallback engine behind LiteLLM `>= 1.108.0` LTS.
+5. **No Destructive Edits Without Backups:** Always create a timestamped `.bak` copy before modifying `~/.claude/settings.json`.
 
 ---
 

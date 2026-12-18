@@ -42,5 +42,11 @@ Claude Desktop / Claude Code（Auto Mode + 开启 Server-side checks）
 
 `cam verify` 专门构造包含 `Read` 工具定义与 `dangerous-tool-use-2026-09-03` 请求头的测试请求，一次性验证：
 1. 流式 SSE 与非流式 JSON 是否都返回了 `safeguard_results`；
-2. `status.type` 是否为 `"available"`（而非配置名不匹配导致的 `"unsupported"`）；
+2. 模型是否真实生成了 `tool_use` 且每个 `tool_use` 都获得 `evaluated` 判定与 `status.type == "available"`（无 `tool_use` 或状态异常直接判定失败，杜绝假绿）；
 3. 分类器端到端耗时是否显著低于 Claude 的 30 秒超时上限。
+
+## 4. Sidecar 安全边界与限制说明
+
+- 内置 Sidecar 定位为轻量原型与备选网关，**其基于提示词的 LLM 分类并不等价于 Anthropic 原生安全分类器，不能单独充当强安全边界**。
+- Sidecar 在调用 LLM 前会优先执行确定性硬拒绝规则（拦截根目录/系统目录破坏性删除、管道远程脚本执行、凭据外传、`sudo`/关闭系统防护与强制覆盖 `main/master` 分支等），并在分类器超时或出错时默认采用 fail-closed 的 `fail_mode: flag`。
+- 服务默认强制要求配置非空 `master_key`、默认拒绝非回环绑定、强制剥离入站鉴权头、限制请求体大小（`10 MiB`）与并发/速率，并为上游和分类器端点分别独立隔离回环代理环境变量。

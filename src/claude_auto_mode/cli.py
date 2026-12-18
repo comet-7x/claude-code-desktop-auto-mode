@@ -16,6 +16,7 @@ from rich.table import Table
 
 from claude_auto_mode import __version__
 from claude_auto_mode.claude_inspector import (
+    assess_desktop_gateway_url,
     fix_claude_code_settings,
     inspect_claude_code_settings,
     inspect_claude_desktop_3p,
@@ -30,6 +31,7 @@ from claude_auto_mode.config import (
     load_yaml_file,
     mask_secret,
     strip_provider_prefix,
+    validate_engine_config,
     validate_litellm_config,
     validate_sidecar_config,
     write_yaml_file,
@@ -118,12 +120,17 @@ def _resolve_config_path(engine: EngineType, config_path: Path | None) -> Path:
 def _load_and_validate(
     engine: EngineType,
     path: Path,
+    *,
+    host_override: str | None = None,
+    port_override: int | None = None,
 ) -> tuple[dict[str, object], list[ValidationIssue]]:
     raw = load_yaml_file(path)
-    if engine == "litellm":
-        return raw, validate_litellm_config(raw)
-    cfg = SidecarConfig.from_dict(raw)
-    return raw, validate_sidecar_config(cfg)
+    return raw, validate_engine_config(
+        engine,
+        raw,
+        host_override=host_override,
+        port_override=port_override,
+    )
 
 
 def _extract_proxy_defaults(
@@ -373,7 +380,12 @@ def start(
         raise typer.Exit(code=1)
 
     try:
-        raw, issues = _load_and_validate(chosen_engine, target)
+        raw, issues = _load_and_validate(
+            chosen_engine,
+            target,
+            host_override=host,
+            port_override=port,
+        )
     except Exception as exc:
         err_console.print(f"[red]Invalid config {target}:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -390,7 +402,8 @@ def start(
         cfg.port = port
         console.print(
             f"[green]Starting Safeguard Sidecar[/green] on http://{cfg.host}:{cfg.port} "
-            f"(upstream: {cfg.upstream_base_url}, classifier: {cfg.classifier_model})"
+            f"(upstream: {cfg.upstream_base_url}, classifier: {cfg.classifier_model}, "
+            f"fail_mode: {cfg.fail_mode})"
         )
         run_sidecar_server(cfg)
         return
@@ -428,7 +441,27 @@ def serve_sidecar(
     port: Annotated[int | None, typer.Option("--port")] = None,
 ) -> None:
     """Internal entrypoint for running the pure-Python Safeguard Sidecar directly."""
-    raw = load_yaml_file(config_path)
+    expanded = config_path.expanduser()
+    if not expanded.exists():
+        err_console.print(f"[red]Config file not found:[/red] {expanded}")
+        raise typer.Exit(code=1)
+    try:
+        raw, issues = _load_and_validate(
+            "sidecar",
+            expanded,
+            host_override=host,
+            port_override=port,
+        )
+    except Exception as exc:
+        err_console.print(f"[red]Invalid sidecar config {expanded}:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    errors = [issue for issue in issues if issue.severity == "error"]
+    if errors:
+        for issue in errors:
+            err_console.print(f"[red][ERROR] {issue.code}: {issue.message}[/red]")
+        raise typer.Exit(code=1)
+
     cfg = SidecarConfig.from_dict(raw)
     if host is not None:
         cfg.host = host
@@ -580,7 +613,8 @@ def doctor(
     # 4. Claude Code ~/.claude/settings.json
     settings_report = inspect_claude_code_settings()
     if settings_report.error:
-        table.add_row("Claude settings.json", "[yellow]WARN[/yellow]", settings_report.error)
+        has_failures = True
+        table.add_row("Claude settings.json", "[red]ACTION NEEDED[/red]", settings_report.error)
     elif settings_report.disables_server_checks:
         has_failures = True
         table.add_row(
@@ -606,17 +640,26 @@ def doctor(
     # 5. Claude Desktop 3P config (read-only)
     desktop_report = inspect_claude_desktop_3p()
     if not desktop_report.exists:
-        table.add_row(
-            "Claude Desktop 3P",
-            "[cyan]INFO[/cyan]",
-            f"{desktop_report.config_dir} not found",
-        )
-    else:
-        issues_3p: list[str] = []
-        if desktop_report.gateway_url and ":3425" in desktop_report.gateway_url:
-            issues_3p.append(
-                f"gateway_url={desktop_report.gateway_url} still points to Magpie (:3425)"
+        if desktop_report.parse_errors or desktop_report.managed_server_checks is False:
+            has_failures = True
+            problems = [*desktop_report.parse_errors]
+            if desktop_report.managed_server_checks is False:
+                problems.append("MDM plist sets inferenceGatewayAutoModeServerChecks=false")
+            table.add_row("Claude Desktop 3P", "[red]ACTION NEEDED[/red]", "; ".join(problems))
+        else:
+            table.add_row(
+                "Claude Desktop 3P",
+                "[yellow]ACTION NEEDED[/yellow]",
+                f"{desktop_report.config_dir} not found; cannot confirm Gateway URL {proxy_url}",
             )
+    else:
+        issues_3p: list[str] = [*desktop_report.parse_errors]
+        url_ok, url_reason = assess_desktop_gateway_url(
+            desktop_report.gateway_url,
+            expected_proxy_url=proxy_url,
+        )
+        if not url_ok and url_reason:
+            issues_3p.append(url_reason)
         if desktop_report.server_checks_enabled is False:
             issues_3p.append("inferenceGatewayAutoModeServerChecks=false")
         if desktop_report.managed_server_checks is False:
@@ -626,9 +669,12 @@ def doctor(
             has_failures = True
             table.add_row("Claude Desktop 3P", "[red]ACTION NEEDED[/red]", "; ".join(issues_3p))
         else:
-            detail = f"url={desktop_report.gateway_url or '<encrypted/hidden>'}"
-            if desktop_report.server_checks_enabled is not None:
-                detail += f", serverChecks={desktop_report.server_checks_enabled}"
+            checks_label = (
+                str(desktop_report.server_checks_enabled)
+                if desktop_report.server_checks_enabled is not None
+                else "enabled (default)"
+            )
+            detail = f"url={desktop_report.gateway_url}, serverChecks={checks_label}"
             table.add_row("Claude Desktop 3P", "[green]OK[/green]", detail)
 
     # 6. macOS LaunchAgent
@@ -776,6 +822,11 @@ def claude_config(
             f"Gateway URL: {desktop_report.gateway_url or '<encrypted or unset>'}\n"
             f"Server Checks Enabled: {desktop_report.server_checks_enabled}\n"
             f"MDM Managed Plist Present: {desktop_report.managed_plist_present}\n"
+            + (
+                "\n".join(f"Error: {e}" for e in desktop_report.parse_errors) + "\n"
+                if desktop_report.parse_errors
+                else ""
+            )
             + (
                 "\n".join(f"Note: {n}" for n in desktop_report.notes)
                 if desktop_report.notes

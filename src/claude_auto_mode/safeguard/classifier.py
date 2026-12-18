@@ -18,6 +18,7 @@ from claude_auto_mode.safeguard.protocol import (
     ToolVerdict,
     build_safeguard_results,
 )
+from claude_auto_mode.safeguard.rules import evaluate_deterministic_rules
 
 logger = logging.getLogger(__name__)
 
@@ -179,10 +180,24 @@ class SafeguardClassifier:
         messages: Sequence[Any],
         tool_calls: Sequence[ToolUseCall],
         permission_mode: str = "auto",
+        classifier_context: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Evaluate proposed tool calls and return Anthropic safeguard_results."""
+        """Evaluate proposed tool calls via deterministic rules first, then LLM classifier."""
         if not tool_calls:
             return build_safeguard_results([])
+
+        # 1. Deterministic hard-deny rules run before any LLM call (prompt-injection immune).
+        deterministic_verdicts: dict[str, ToolVerdict] = {}
+        remaining_calls: list[ToolUseCall] = []
+        for call in tool_calls:
+            rule_verdict = evaluate_deterministic_rules(call)
+            if rule_verdict is not None:
+                deterministic_verdicts[call.id] = rule_verdict
+            else:
+                remaining_calls.append(call)
+
+        if not remaining_calls:
+            return build_safeguard_results([deterministic_verdicts[c.id] for c in tool_calls])
 
         transcript = build_transcript_summary(
             messages,
@@ -196,10 +211,16 @@ class SafeguardClassifier:
                 "name": call.name,
                 "input": call.input_data,
             }
-            for call in tool_calls
+            for call in remaining_calls
         ]
+        safe_context = (
+            json.dumps(classifier_context, ensure_ascii=False)
+            if classifier_context
+            else json.dumps({"permission_mode": permission_mode})
+        )
         user_prompt = (
-            f"permission_mode: {permission_mode}\n\n"
+            f"permission_mode: {permission_mode}\n"
+            f"classifier_context: {safe_context}\n\n"
             f"<untrusted_transcript>\n{transcript}\n</untrusted_transcript>\n\n"
             "<untrusted_tool_calls>\n"
             f"{json.dumps(serialized_calls, ensure_ascii=False, indent=2)}\n"
@@ -211,17 +232,26 @@ class SafeguardClassifier:
                 system_prompt=self.build_system_prompt(),
                 user_prompt=user_prompt,
             )
-            verdicts = self._parse_verdicts(raw_reply, tool_calls)
-            return build_safeguard_results(verdicts)
+            llm_verdicts = {
+                v.tool_use_id: v for v in self._parse_verdicts(raw_reply, remaining_calls)
+            }
         except httpx.TimeoutException:
             logger.warning(
                 "Safeguard classifier timed out after %.1fs",
                 self.config.classifier_timeout_seconds,
             )
-            return self._fallback_results(tool_calls, reason="timeout")
+            llm_verdicts = {
+                c.id: self._fallback_single_verdict(c.id, reason="timeout") for c in remaining_calls
+            }
         except Exception as exc:
             logger.warning("Safeguard classifier failed: %s", exc)
-            return self._fallback_results(tool_calls, reason="classifier_error")
+            llm_verdicts = {
+                c.id: self._fallback_single_verdict(c.id, reason="classifier_error")
+                for c in remaining_calls
+            }
+
+        combined = [deterministic_verdicts.get(c.id) or llm_verdicts[c.id] for c in tool_calls]
+        return build_safeguard_results(combined)
 
     async def _call_classifier_model(self, *, system_prompt: str, user_prompt: str) -> str:
         timeout = httpx.Timeout(self.config.classifier_timeout_seconds)

@@ -31,7 +31,7 @@ Claude Desktop (Server-side Auto mode checks ON)
 | :--- | :--- | :--- |
 | **How it works** | Generates, validates, and runs **LiteLLM Proxy** (`>= 1.108.0` LTS) with `safeguards_classifier_model` | Pure-Python ASGI proxy (`starlette` + `httpx` + `uvicorn`) evaluating tool calls and injecting `safeguard_results` |
 | **Dependencies** | Requires `litellm[proxy]>=1.108.0` (`>=1.107.0` min) | Zero LiteLLM runtime dependency |
-| **Best for** | Production parity with upstream LiteLLM features (`safeguards_classifier_prompt`, LTS support) | Minimal footprint, quick debugging, custom `fail_mode: flag`, or model aliasing |
+| **Best for** | **Primary production recommendation** — official LiteLLM `safeguards_classifier_model` support and LTS stability | **Prototype / fallback engine** — minimal footprint, deterministic hard-deny rules, and fail-closed (`fail_mode: flag`) option |
 | **Shared CLI tools** | `cam init`, `cam validate`, `cam doctor`, `cam verify`, `cam claude-config`, `cam service` | Same unified CLI, diagnostics, LaunchAgent, and live probe |
 
 > **Using native Claude models through Magpie?** You do not need LiteLLM or the Sidecar—just ensure your Magpie route group (main, fallback, and compaction models) passes `anthropic-beta`, `safeguards`, and `safeguard_results` natively, and re-enable Server-side Auto mode checks.
@@ -91,7 +91,7 @@ cam service status
 ### 4. Point Claude Desktop at `127.0.0.1:4000`
 
 1. In macOS menu bar: **Developer → Configure Third-Party Inference…**
-2. Set **Gateway URL** to `http://127.0.0.1:4000` (replacing `http://127.0.0.1:3425`).
+2. Set **Gateway URL** to `http://127.0.0.1:4000` (replacing `http://127.0.0.1:3425`, **without** trailing `/v1`).
 3. Paste the generated `master_key` printed by `cam init` into **API Key**.
 4. Re-enable **Server-side Auto mode checks** (`inferenceGatewayAutoModeServerChecks = true`).
 5. Clean up any legacy override in `~/.claude/settings.json` (`"CLAUDE_CODE_AUTO_MODE_SERVER": "0"`):
@@ -109,7 +109,17 @@ cam doctor
 cam verify --both
 ```
 
-> **Important:** Claude Desktop `/status` can report `Auto mode server: Enabled` optimistically before the first tool-calling turn completes. `cam verify --both` sends real streaming SSE and JSON `/v1/messages` requests carrying `anthropic-beta: dangerous-tool-use-2026-09-03` + `safeguards` and confirms `status.type == "available"` and evaluated tool verdicts under the 30-second budget.
+> **Important:** Claude Desktop `/status` can report `Auto mode server: Enabled` optimistically before the first tool-calling turn completes. `cam verify --both` sends real streaming SSE and JSON `/v1/messages` requests carrying `anthropic-beta: dangerous-tool-use-2026-09-03` + `safeguards` and **fails unless** at least one `tool_use` block is emitted and every `tool_use` receives an `evaluated` verdict (`not_flagged` or `flagged`) with `status.type == "available"` under the 30-second budget.
+
+### Final Live Acceptance Checklist (Claude Desktop)
+
+After `cam doctor` and `cam verify --both` pass:
+
+1. Restart Claude Desktop and open a new **Code** session in **Auto mode**.
+2. Execute a real file edit or shell command and verify:
+   - Waiting ~5 minutes triggers **no** built-in deprecation banner or forced `Continue` card.
+   - Running `/status` **after** the tool-calling turn completes still shows server-side checks enabled.
+   - Gateway logs record `status=available`, `evaluated` tool verdicts, and classifier latency well under 30 seconds.
 
 ---
 
@@ -130,6 +140,7 @@ cam verify --both
 ## Security & Operational Notes
 
 - **Data sent to classifier:** When evaluating a tool call, both LiteLLM and the built-in Sidecar send bounded conversation context and up to the first `500` characters of each `tool_result` to your configured classifier model. Pick a trusted provider channel and a fast model so classification stays well below Claude's 30-second timeout.
+- **Security boundary warning (Sidecar):** Prompt-based LLM classification in the built-in Sidecar is **not** equivalent to Anthropic's native safety model and must **not** be relied on as a standalone strong security boundary against prompt injection. The Sidecar applies deterministic hard-deny rules first and defaults to fail-closed `fail_mode: flag` on classifier errors/timeouts, requires a non-empty `master_key` (`allow_unauthenticated` off by default), enforces loopback binding (`allow_non_loopback` off by default), caps request size (`10 MiB`) and concurrency/RPM, and isolates loopback HTTP clients from env proxies.
 - **Secret handling:** Generated config files use `0600` permissions. `cam doctor` and `cam service logs` mask API keys and bearer tokens, and `cam claude-config` never reads or prints encrypted keys from `Claude-3p`.
 
 ## Development & Code Quality

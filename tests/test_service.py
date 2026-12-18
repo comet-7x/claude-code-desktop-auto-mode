@@ -5,8 +5,11 @@ from __future__ import annotations
 import plistlib
 from pathlib import Path
 
+import pytest
+
 from claude_auto_mode.service import (
     build_launch_agent_plist,
+    install_launch_agent,
     read_recent_logs,
     redact_secrets,
     resolve_engine_command,
@@ -65,3 +68,23 @@ def test_redact_secrets_and_read_recent_logs(tmp_path: Path) -> None:
     assert "sk-proj-abcdef123456" not in lines[1]
     assert lines[2] == "Normal startup message"
     assert "<REDACTED>" in redact_secrets("x-api-key: supersecret")
+
+
+def test_install_launch_agent_rejects_invalid_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("claude_auto_mode.service.sys.platform", "darwin")
+    bad_cfg = tmp_path / "bad.yaml"
+    bad_cfg.write_text(
+        "server:\n  host: 127.0.0.1\n  port: 4000\n  master_key: ''\n"
+        "classifier:\n  model: gpt-4o-mini\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="MISSING_MASTER_KEY"):
+        install_launch_agent(
+            engine="sidecar",
+            config_path=bad_cfg,
+            agents_dir=tmp_path / "agents",
+            logs_dir=tmp_path / "logs",
+            load_now=False,
+        )

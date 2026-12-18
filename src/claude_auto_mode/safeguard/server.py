@@ -5,6 +5,8 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import time
+from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -16,7 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from claude_auto_mode.config import SidecarConfig, is_loopback_url
+from claude_auto_mode.config import SidecarConfig, is_loopback_url, validate_sidecar_config
 from claude_auto_mode.safeguard.classifier import SafeguardClassifier
 from claude_auto_mode.safeguard.protocol import (
     SseStreamAccumulator as _SseAccumulator,
@@ -50,9 +52,52 @@ _HOP_BY_HOP_HEADERS = frozenset(
 )
 
 
-def _anthropic_error(status_code: int, error_type: str, message: str) -> JSONResponse:
+class _BodyTooLargeError(Exception):
+    """Raised when an incoming HTTP body exceeds max_request_body_bytes."""
+
+
+class _RateAndConcurrencyGuard:
+    """Bounded concurrency counter + sliding-window RPM rate limiter."""
+
+    def __init__(self, *, max_concurrent: int, rate_limit_rpm: int) -> None:
+        self._max_concurrent = max_concurrent
+        self._in_flight = 0
+        self._rate_limit_rpm = rate_limit_rpm
+        self._timestamps: deque[float] = deque()
+
+    def check_rate_limit(self) -> bool:
+        if self._rate_limit_rpm <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+        if len(self._timestamps) >= self._rate_limit_rpm:
+            return False
+        self._timestamps.append(now)
+        return True
+
+    def try_acquire_slot(self) -> bool:
+        if self._in_flight >= self._max_concurrent:
+            return False
+        self._in_flight += 1
+        return True
+
+    def release_slot(self) -> None:
+        if self._in_flight > 0:
+            self._in_flight -= 1
+
+
+def _anthropic_error(
+    status_code: int,
+    error_type: str,
+    message: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
+        headers=headers,
         content={
             "type": "error",
             "error": {
@@ -73,9 +118,10 @@ def _extract_client_token(headers: Mapping[str, str]) -> str | None:
     return None
 
 
-def _is_authorized(headers: Mapping[str, str], master_key: str) -> bool:
+def _is_authorized(headers: Mapping[str, str], config: SidecarConfig) -> bool:
+    master_key = config.master_key.strip()
     if not master_key:
-        return True
+        return config.allow_unauthenticated
     token = _extract_client_token(headers)
     if token is None:
         return False
@@ -89,9 +135,8 @@ def _prepare_upstream_headers(
     forwarded: dict[str, str] = {}
     for key, value in incoming.items():
         lower = key.lower()
-        if lower in _HOP_BY_HOP_HEADERS:
-            continue
-        if lower in ("x-api-key", "authorization") and config.master_key:
+        # Always strip hop-by-hop and inbound client auth headers to avoid leaking tokens upstream.
+        if lower in _HOP_BY_HOP_HEADERS or lower in ("x-api-key", "authorization"):
             continue
         forwarded[key] = value
 
@@ -106,34 +151,99 @@ def _filter_response_headers(headers: httpx.Headers) -> dict[str, str]:
     return {key: value for key, value in headers.items() if key.lower() not in _HOP_BY_HOP_HEADERS}
 
 
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            declared = -1
+        if declared > max_bytes:
+            raise _BodyTooLargeError
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise _BodyTooLargeError
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def create_sidecar_app(
     config: SidecarConfig,
     *,
     http_client: httpx.AsyncClient | None = None,
+    classifier_http_client: httpx.AsyncClient | None = None,
 ) -> Starlette:
     """Create a Starlette ASGI application implementing the Safeguard Sidecar Proxy."""
-    owns_client = http_client is None
+    validation_errors = [
+        issue for issue in validate_sidecar_config(config) if issue.severity == "error"
+    ]
+    if validation_errors:
+        joined = "; ".join(f"{e.code}: {e.message}" for e in validation_errors)
+        raise ValueError(f"Refusing to initialize Sidecar with invalid config: {joined}")
+
+    owns_upstream = http_client is None
+    owns_classifier = classifier_http_client is None and http_client is None
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        if owns_client:
-            trust_env = not (
-                is_loopback_url(config.upstream_base_url)
-                and is_loopback_url(config.classifier_base_url)
-            )
-            client = httpx.AsyncClient(
+        if owns_upstream:
+            upstream_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(300.0, connect=10.0),
-                trust_env=trust_env,
+                trust_env=not is_loopback_url(config.upstream_base_url),
             )
-            app.state.http_client = client
+            app.state.http_client = upstream_client
         else:
             app.state.http_client = http_client
-        app.state.classifier = SafeguardClassifier(config=config, http_client=app.state.http_client)
+
+        if classifier_http_client is not None:
+            app.state.classifier_http_client = classifier_http_client
+        elif not owns_upstream:
+            app.state.classifier_http_client = http_client
+        else:
+            app.state.classifier_http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(config.classifier_timeout_seconds + 5.0, connect=10.0),
+                trust_env=not is_loopback_url(config.classifier_base_url),
+            )
+
+        app.state.classifier = SafeguardClassifier(
+            config=config,
+            http_client=app.state.classifier_http_client,
+        )
+        app.state.guard = _RateAndConcurrencyGuard(
+            max_concurrent=config.max_concurrent_requests,
+            rate_limit_rpm=config.rate_limit_rpm,
+        )
         try:
             yield
         finally:
-            if owns_client:
+            if owns_upstream:
                 await app.state.http_client.aclose()
+            if owns_classifier:
+                await app.state.classifier_http_client.aclose()
+
+    def _admit_request(request: Request) -> JSONResponse | None:
+        if not _is_authorized(request.headers, config):
+            return _anthropic_error(401, "authentication_error", "Invalid API key.")
+        guard: _RateAndConcurrencyGuard = request.app.state.guard
+        if not guard.check_rate_limit():
+            return _anthropic_error(
+                429,
+                "rate_limit_error",
+                "Local gateway RPM rate limit exceeded.",
+                headers={"Retry-After": "5"},
+            )
+        if not guard.try_acquire_slot():
+            return _anthropic_error(
+                429,
+                "overloaded_error",
+                "Local gateway max_concurrent_requests reached.",
+                headers={"Retry-After": "1"},
+            )
+        return None
 
     async def healthz(request: Request) -> JSONResponse:
         return JSONResponse(
@@ -141,97 +251,24 @@ def create_sidecar_app(
                 "status": "ok",
                 "engine": "sidecar",
                 "classifier_model": config.classifier_model,
+                "fail_mode": config.fail_mode,
                 "upstream_base_url": config.upstream_base_url,
             }
         )
 
     async def list_models(request: Request) -> Response:
-        if not _is_authorized(request.headers, config.master_key):
-            return _anthropic_error(401, "authentication_error", "Invalid API key.")
+        rejection = _admit_request(request)
+        if rejection is not None:
+            return rejection
 
-        client: httpx.AsyncClient = request.app.state.http_client
-        headers = _prepare_upstream_headers(request.headers, config)
-        target_url = f"{config.upstream_base_url}/v1/models"
+        guard: _RateAndConcurrencyGuard = request.app.state.guard
         try:
-            upstream_resp = await client.get(
-                target_url, headers=headers, params=request.query_params
-            )
-        except httpx.RequestError as exc:
-            return _anthropic_error(
-                502,
-                "api_connection_error",
-                f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
-            )
-        content_type = upstream_resp.headers.get("content-type", "application/json")
-        if "application/json" in content_type and upstream_resp.status_code == 200:
+            client: httpx.AsyncClient = request.app.state.http_client
+            headers = _prepare_upstream_headers(request.headers, config)
+            target_url = f"{config.upstream_base_url}/v1/models"
             try:
-                payload = upstream_resp.json()
-                if (
-                    isinstance(payload, dict)
-                    and isinstance(payload.get("data"), list)
-                    and config.model_aliases
-                ):
-                    existing_ids = {
-                        item.get("id") for item in payload["data"] if isinstance(item, dict)
-                    }
-                    for alias in config.model_aliases:
-                        if alias not in existing_ids:
-                            payload["data"].append(
-                                {
-                                    "id": alias,
-                                    "object": "model",
-                                    "owned_by": "claude-auto-mode-sidecar",
-                                }
-                            )
-                    return JSONResponse(payload, status_code=200)
-            except ValueError:
-                pass
-        return Response(
-            content=upstream_resp.content,
-            status_code=upstream_resp.status_code,
-            media_type=content_type,
-        )
-
-    async def handle_messages(request: Request) -> Response:
-        if not _is_authorized(request.headers, config.master_key):
-            return _anthropic_error(401, "authentication_error", "Invalid API key.")
-
-        raw_body = await request.body()
-        try:
-            body_obj = json.loads(raw_body)
-        except json.JSONDecodeError:
-            return _anthropic_error(
-                400, "invalid_request_error", "Request body must be valid JSON."
-            )
-        if not isinstance(body_obj, dict):
-            return _anthropic_error(400, "invalid_request_error", "JSON body must be an object.")
-
-        safeguard_ctx = inspect_safeguard_request(request.headers, body_obj)
-        upstream_body = dict(body_obj)
-        model_name = upstream_body.get("model")
-        if isinstance(model_name, str) and model_name in config.model_aliases:
-            upstream_body["model"] = config.model_aliases[model_name]
-
-        upstream_headers = _prepare_upstream_headers(request.headers, config)
-        if safeguard_ctx.enabled and config.upstream_safeguards_mode == "strip":
-            upstream_headers, upstream_body = strip_safeguards_for_upstream(
-                upstream_headers,
-                upstream_body,
-            )
-
-        target_url = f"{config.upstream_base_url}/v1/messages"
-        client: httpx.AsyncClient = request.app.state.http_client
-        classifier: SafeguardClassifier = request.app.state.classifier
-        is_stream = bool(upstream_body.get("stream"))
-        messages = body_obj.get("messages")
-        message_seq = messages if isinstance(messages, list) else []
-
-        if not is_stream:
-            try:
-                upstream_resp = await client.post(
-                    target_url,
-                    headers=upstream_headers,
-                    json=upstream_body,
+                upstream_resp = await client.get(
+                    target_url, headers=headers, params=request.query_params
                 )
             except httpx.RequestError as exc:
                 return _anthropic_error(
@@ -239,78 +276,199 @@ def create_sidecar_app(
                     "api_connection_error",
                     f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
                 )
-            resp_headers = _filter_response_headers(upstream_resp.headers)
             content_type = upstream_resp.headers.get("content-type", "application/json")
-            if (
-                upstream_resp.status_code == 200
-                and safeguard_ctx.enabled
-                and "application/json" in content_type
-            ):
+            if "application/json" in content_type and upstream_resp.status_code == 200:
                 try:
-                    data = upstream_resp.json()
-                    if isinstance(data, dict) and not has_safeguard_results(data):
-                        tool_calls = extract_tool_uses_from_message(data)
-                        if tool_calls:
-                            results = await classifier.evaluate_tool_calls(
-                                messages=message_seq,
-                                tool_calls=tool_calls,
-                                permission_mode=safeguard_ctx.permission_mode,
-                            )
-                        else:
-                            results = build_safeguard_results([])
-                        data["safeguard_results"] = results
-                        return JSONResponse(data, status_code=200)
+                    payload = upstream_resp.json()
+                    if (
+                        isinstance(payload, dict)
+                        and isinstance(payload.get("data"), list)
+                        and config.model_aliases
+                    ):
+                        existing_ids = {
+                            item.get("id") for item in payload["data"] if isinstance(item, dict)
+                        }
+                        for alias in config.model_aliases:
+                            if alias not in existing_ids:
+                                payload["data"].append(
+                                    {
+                                        "id": alias,
+                                        "object": "model",
+                                        "owned_by": "claude-auto-mode-sidecar",
+                                    }
+                                )
+                        return JSONResponse(payload, status_code=200)
                 except ValueError:
                     pass
             return Response(
                 content=upstream_resp.content,
                 status_code=upstream_resp.status_code,
-                headers=resp_headers,
                 media_type=content_type,
             )
+        finally:
+            guard.release_slot()
 
-        # Streaming SSE path: hold only message_delta until classifier verdict is ready.
-        if not safeguard_ctx.enabled:
-            return await _stream_passthrough(client, target_url, upstream_headers, upstream_body)
+    async def handle_messages(request: Request) -> Response:
+        rejection = _admit_request(request)
+        if rejection is not None:
+            return rejection
 
-        return await _stream_with_safeguards(
-            client=client,
-            classifier=classifier,
-            target_url=target_url,
-            upstream_headers=upstream_headers,
-            upstream_body=upstream_body,
-            messages=message_seq,
-            permission_mode=safeguard_ctx.permission_mode,
-        )
+        guard: _RateAndConcurrencyGuard = request.app.state.guard
+        released_by_stream = False
+        try:
+            try:
+                raw_body = await _read_bounded_body(request, config.max_request_body_bytes)
+            except _BodyTooLargeError:
+                return _anthropic_error(
+                    413,
+                    "invalid_request_error",
+                    f"Request body exceeds limit of {config.max_request_body_bytes} bytes.",
+                )
+
+            try:
+                body_obj = json.loads(raw_body)
+            except json.JSONDecodeError:
+                return _anthropic_error(
+                    400, "invalid_request_error", "Request body must be valid JSON."
+                )
+            if not isinstance(body_obj, dict):
+                return _anthropic_error(
+                    400, "invalid_request_error", "JSON body must be an object."
+                )
+
+            safeguard_ctx = inspect_safeguard_request(request.headers, body_obj)
+            upstream_body = dict(body_obj)
+            model_name = upstream_body.get("model")
+            if isinstance(model_name, str) and model_name in config.model_aliases:
+                upstream_body["model"] = config.model_aliases[model_name]
+
+            upstream_headers = _prepare_upstream_headers(request.headers, config)
+            if safeguard_ctx.enabled and config.upstream_safeguards_mode == "strip":
+                upstream_headers, upstream_body = strip_safeguards_for_upstream(
+                    upstream_headers,
+                    upstream_body,
+                )
+
+            target_url = f"{config.upstream_base_url}/v1/messages"
+            client: httpx.AsyncClient = request.app.state.http_client
+            classifier: SafeguardClassifier = request.app.state.classifier
+            is_stream = bool(upstream_body.get("stream"))
+            messages = body_obj.get("messages")
+            message_seq = messages if isinstance(messages, list) else []
+
+            if not is_stream:
+                try:
+                    upstream_resp = await client.post(
+                        target_url,
+                        headers=upstream_headers,
+                        json=upstream_body,
+                    )
+                except httpx.RequestError as exc:
+                    return _anthropic_error(
+                        502,
+                        "api_connection_error",
+                        f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
+                    )
+                resp_headers = _filter_response_headers(upstream_resp.headers)
+                content_type = upstream_resp.headers.get("content-type", "application/json")
+                if (
+                    upstream_resp.status_code == 200
+                    and safeguard_ctx.enabled
+                    and "application/json" in content_type
+                ):
+                    try:
+                        data = upstream_resp.json()
+                        if isinstance(data, dict) and not has_safeguard_results(data):
+                            tool_calls = extract_tool_uses_from_message(data)
+                            if tool_calls:
+                                results = await classifier.evaluate_tool_calls(
+                                    messages=message_seq,
+                                    tool_calls=tool_calls,
+                                    permission_mode=safeguard_ctx.permission_mode,
+                                    classifier_context=safeguard_ctx.classifier_context,
+                                )
+                            else:
+                                results = build_safeguard_results([])
+                            data["safeguard_results"] = results
+                            return JSONResponse(data, status_code=200)
+                    except ValueError:
+                        pass
+                return Response(
+                    content=upstream_resp.content,
+                    status_code=upstream_resp.status_code,
+                    headers=resp_headers,
+                    media_type=content_type,
+                )
+
+            if not safeguard_ctx.enabled:
+                resp = await _stream_passthrough(
+                    client,
+                    target_url,
+                    upstream_headers,
+                    upstream_body,
+                    on_close=guard.release_slot,
+                )
+                released_by_stream = isinstance(resp, StreamingResponse)
+                return resp
+
+            resp = await _stream_with_safeguards(
+                client=client,
+                classifier=classifier,
+                target_url=target_url,
+                upstream_headers=upstream_headers,
+                upstream_body=upstream_body,
+                messages=message_seq,
+                permission_mode=safeguard_ctx.permission_mode,
+                classifier_context=safeguard_ctx.classifier_context,
+                on_close=guard.release_slot,
+            )
+            released_by_stream = isinstance(resp, StreamingResponse)
+            return resp
+        finally:
+            if not released_by_stream:
+                guard.release_slot()
 
     async def proxy_fallback(request: Request) -> Response:
-        if not _is_authorized(request.headers, config.master_key):
-            return _anthropic_error(401, "authentication_error", "Invalid API key.")
+        rejection = _admit_request(request)
+        if rejection is not None:
+            return rejection
 
-        client: httpx.AsyncClient = request.app.state.http_client
-        headers = _prepare_upstream_headers(request.headers, config)
-        target_url = f"{config.upstream_base_url}{request.url.path}"
-        body = await request.body()
+        guard: _RateAndConcurrencyGuard = request.app.state.guard
         try:
-            upstream_resp = await client.request(
-                method=request.method,
-                url=target_url,
-                headers=headers,
-                params=request.query_params,
-                content=body,
+            try:
+                body = await _read_bounded_body(request, config.max_request_body_bytes)
+            except _BodyTooLargeError:
+                return _anthropic_error(
+                    413,
+                    "invalid_request_error",
+                    f"Request body exceeds limit of {config.max_request_body_bytes} bytes.",
+                )
+
+            client: httpx.AsyncClient = request.app.state.http_client
+            headers = _prepare_upstream_headers(request.headers, config)
+            target_url = f"{config.upstream_base_url}{request.url.path}"
+            try:
+                upstream_resp = await client.request(
+                    method=request.method,
+                    url=target_url,
+                    headers=headers,
+                    params=request.query_params,
+                    content=body,
+                )
+            except httpx.RequestError as exc:
+                return _anthropic_error(
+                    502,
+                    "api_connection_error",
+                    f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
+                )
+            return Response(
+                content=upstream_resp.content,
+                status_code=upstream_resp.status_code,
+                headers=_filter_response_headers(upstream_resp.headers),
+                media_type=upstream_resp.headers.get("content-type"),
             )
-        except httpx.RequestError as exc:
-            return _anthropic_error(
-                502,
-                "api_connection_error",
-                f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
-            )
-        return Response(
-            content=upstream_resp.content,
-            status_code=upstream_resp.status_code,
-            headers=_filter_response_headers(upstream_resp.headers),
-            media_type=upstream_resp.headers.get("content-type"),
-        )
+        finally:
+            guard.release_slot()
 
     routes = [
         Route("/health", healthz, methods=["GET"]),
@@ -327,6 +485,8 @@ async def _stream_passthrough(
     target_url: str,
     upstream_headers: dict[str, str],
     upstream_body: dict[str, Any],
+    *,
+    on_close: Any,
 ) -> Response:
     req = client.build_request("POST", target_url, headers=upstream_headers, json=upstream_body)
     try:
@@ -353,6 +513,7 @@ async def _stream_passthrough(
                 yield chunk
         finally:
             await upstream_resp.aclose()
+            on_close()
 
     return StreamingResponse(
         body_iter(),
@@ -371,6 +532,8 @@ async def _stream_with_safeguards(
     upstream_body: dict[str, Any],
     messages: list[Any],
     permission_mode: str,
+    classifier_context: dict[str, Any],
+    on_close: Any,
 ) -> Response:
     req = client.build_request("POST", target_url, headers=upstream_headers, json=upstream_body)
     try:
@@ -406,6 +569,7 @@ async def _stream_with_safeguards(
                 messages=messages,
                 tool_calls=tool_calls,
                 permission_mode=permission_mode,
+                classifier_context=classifier_context,
             )
         else:
             cached_results = build_safeguard_results([])
@@ -449,6 +613,7 @@ async def _stream_with_safeguards(
                 yield build_synthetic_message_delta_frame(results, stop_reason=stop_reason).encode()
         finally:
             await upstream_resp.aclose()
+            on_close()
 
     return StreamingResponse(
         sse_iter(),

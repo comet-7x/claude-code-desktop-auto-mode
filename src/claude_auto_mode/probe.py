@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,7 @@ from claude_auto_mode.constants import (
     RECOMMENDED_LITELLM_VERSION,
     SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
     SAFEGUARDS_BETA_HEADER,
+    VALID_SAFEGUARD_OUTCOMES,
 )
 from claude_auto_mode.safeguard.protocol import SseStreamAccumulator
 
@@ -229,11 +231,12 @@ def _build_probe_payload(*, model: str, stream: bool) -> dict[str, Any]:
 def _evaluate_probe_results(
     *,
     safeguard_results: list[dict[str, Any]] | None,
-    tool_use_count: int,
+    expected_tool_ids: Sequence[str],
     stream: bool,
     status_code: int,
     elapsed: float,
 ) -> SafeguardProbeResult:
+    tool_use_count = len(expected_tool_ids)
     warnings: list[str] = []
     if elapsed >= CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS - 8.0:
         warnings.append(
@@ -299,18 +302,51 @@ def _evaluate_probe_results(
         )
 
     if tool_use_count == 0:
-        warnings.append(
-            "Upstream model returned text without a tool_use block; "
-            "safeguard_results status is 'available', "
-            "but classifier tool evaluation was not exercised."
+        return SafeguardProbeResult(
+            ok=False,
+            stream=stream,
+            elapsed_seconds=elapsed,
+            status_code=status_code,
+            safeguard_status=status_type,
+            tool_use_count=0,
+            tool_verdicts=tool_verdicts,
+            warnings=warnings,
+            raw_safeguard_results=safeguard_results,
+            error=(
+                "Upstream model returned text without a tool_use block; "
+                "classifier tool evaluation could not be verified."
+            ),
         )
-    else:
-        unavailable_ids = [tid for tid, v in tool_verdicts.items() if v.get("type") != "evaluated"]
-        if unavailable_ids:
-            warnings.append(
-                f"Tool call(s) {unavailable_ids} were not marked as 'evaluated' "
-                f"(verdicts: {tool_verdicts})."
-            )
+
+    missing_or_invalid: list[str] = []
+    for tid in expected_tool_ids:
+        verdict = tool_verdicts.get(tid)
+        if verdict is None:
+            missing_or_invalid.append(f"{tid}:missing")
+            continue
+        if verdict.get("type") != "evaluated":
+            missing_or_invalid.append(f"{tid}:type={verdict.get('type')!r}")
+            continue
+        outcome = verdict.get("outcome")
+        if outcome not in VALID_SAFEGUARD_OUTCOMES:
+            missing_or_invalid.append(f"{tid}:outcome={outcome!r}")
+
+    if missing_or_invalid:
+        return SafeguardProbeResult(
+            ok=False,
+            stream=stream,
+            elapsed_seconds=elapsed,
+            status_code=status_code,
+            safeguard_status=status_type,
+            tool_use_count=tool_use_count,
+            tool_verdicts=tool_verdicts,
+            warnings=warnings,
+            raw_safeguard_results=safeguard_results,
+            error=(
+                "Not every tool_use received a valid evaluated verdict: "
+                + ", ".join(missing_or_invalid)
+            ),
+        )
 
     return SafeguardProbeResult(
         ok=True,
@@ -376,15 +412,19 @@ async def verify_safeguard_roundtrip(
                 )
             data = resp.json()
             content = data.get("content") if isinstance(data, dict) else []
-            tool_count = (
-                sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_use")
+            expected_tool_ids = (
+                [
+                    str(b.get("id"))
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id")
+                ]
                 if isinstance(content, list)
-                else 0
+                else []
             )
             results = data.get("safeguard_results") if isinstance(data, dict) else None
             return _evaluate_probe_results(
                 safeguard_results=results if isinstance(results, list) else None,
-                tool_use_count=tool_count,
+                expected_tool_ids=expected_tool_ids,
                 stream=False,
                 status_code=resp.status_code,
                 elapsed=elapsed,
@@ -426,7 +466,7 @@ async def verify_safeguard_roundtrip(
         elapsed = time.monotonic() - started
         return _evaluate_probe_results(
             safeguard_results=found_results,
-            tool_use_count=len(accumulator.completed_tool_uses),
+            expected_tool_ids=[call.id for call in accumulator.completed_tool_uses],
             stream=True,
             status_code=200,
             elapsed=elapsed,

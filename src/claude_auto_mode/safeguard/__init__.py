@@ -12,6 +12,7 @@ from claude_auto_mode.safeguard.protocol import (
     has_dangerous_tool_use_safeguard,
     has_safeguard_results,
 )
+from claude_auto_mode.safeguard.rules import evaluate_deterministic_rules
 from claude_auto_mode.safeguard.server import create_sidecar_app, run_sidecar_server
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "ToolUseCall",
     "build_safeguard_results",
     "create_sidecar_app",
+    "evaluate_deterministic_rules",
     "extract_tool_uses_from_message",
     "has_dangerous_tool_use_safeguard",
     "has_safeguard_results",
