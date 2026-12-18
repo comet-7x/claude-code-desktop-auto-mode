@@ -42,7 +42,11 @@ Claude Desktop (Server-side Auto mode checks ON)
 
 ### 1. Install
 
-Using `uv` (recommended):
+Choose one installation path:
+
+#### Daily use: install as a `uv` tool (recommended)
+
+`uv tool install` creates an isolated tool environment under the uv tools directory (for example `~/.local/share/uv/tools/claude-code-desktop-auto-mode` on macOS/Linux; check with `uv tool dir`), installs executables into `uv tool dir --bin` (typically `~/.local/bin`, which must be on `PATH`), and does **not** use the project's `.venv`. This is the simplest choice when you only need the `cam` / `claude-auto-mode` commands.
 
 ```bash
 # Install the toolkit CLI (`claude-auto-mode` / `cam`)
@@ -54,7 +58,19 @@ uv tool install --upgrade "litellm[proxy,extra-proxy]>=1.108.0"
 litellm --version
 ```
 
-Or with `pip` in a virtual environment:
+Use `uv tool install --upgrade /path/to/claude-code-desktop-auto-mode` to update the CLI later.
+
+#### Project virtual environment: install this repo in editable mode
+
+For working inside this repository, use the project `.venv` created by `make sync`. Editable mode picks up source edits immediately; LiteLLM comes from the `[litellm]` extra instead of a separate uv tool environment:
+
+```bash
+make sync                 # uv sync --extra dev (dev environment)
+uv sync --extra litellm    # add LiteLLM to the project environment
+uv run --extra litellm cam --help
+```
+
+Pure `pip` users can instead create/activate a virtual environment first, then run:
 
 ```bash
 pip install -e ".[litellm]"

@@ -44,7 +44,11 @@ Claude Desktop（开启 Server-side Auto mode checks）
 
 ### 1. 安装工具与代理
 
-推荐使用 `uv`：
+请选择一种与你的使用方式匹配的安装方案：
+
+#### 日常使用：安装为 `uv` 工具（推荐）
+
+`uv tool install` 会在 uv 工具目录（macOS/Linux 上例如 `~/.local/share/uv/tools/claude-code-desktop-auto-mode`，可用 `uv tool dir` 查看）创建**独立工具环境**，把 `cam` / `claude-auto-mode` 命令安装到 `uv tool dir --bin` 目录（通常为 `~/.local/bin`，需确保在 `PATH` 中），**不会使用项目目录里的 `.venv`**。如果只需要日常调用 `cam`，选这种方式最简单。
 
 ```bash
 # 安装本工具 CLI（提供 claude-auto-mode 与简写命令 cam）
@@ -56,7 +60,19 @@ uv tool install --upgrade "litellm[proxy,extra-proxy]>=1.108.0"
 litellm --version
 ```
 
-或使用 `pip`：
+后续更新 CLI 请执行 `uv tool install --upgrade /path/to/claude-code-desktop-auto-mode`。
+
+#### 项目虚拟环境：以可编辑模式安装本仓库
+
+如果你要在仓库中开发或修改源码，请使用 `make sync` 创建的项目 `.venv`。可编辑模式会直接加载源码改动，LiteLLM 由 `[litellm]` extra 提供，而不是单独的 uv 工具环境：
+
+```bash
+make sync                 # uv sync --extra dev（开发环境）
+uv sync --extra litellm    # 向项目环境补装 LiteLLM
+uv run --extra litellm cam --help
+```
+
+如果只使用 `pip`，请先创建并激活虚拟环境，再执行：
 
 ```bash
 pip install -e ".[litellm]"
@@ -146,7 +162,7 @@ cam verify --both
 - **密钥安全：** 生成的配置文件权限自动设为 `0600`，`cam doctor` 与 `cam service logs` 会自动对 Bearer Token 与 `sk-` 密钥脱敏，且 `cam claude-config` 不会读取或打印 `Claude-3p` 中的加密密钥。
 - **网络与代理自动判定（无需人工开关代理）：** 本工具与 Sidecar 内置 `httpx[socks]`（`socksio`），并对回环地址自动设置 `trust_env=False` 直连。使用 `cam start --engine litellm` 或 `cam service install` 启动回环目标（`127.0.0.1:3425`）时，会自动为子进程/LaunchAgent 清理代理变量，不影响宿主机全局代理（`cam doctor` 显示 `AUTO-ISOLATED`）。若配置为非回环远程目标，`cam doctor` 会自动探测代理端口连通性并检查 LiteLLM 环境是否已安装 `socksio`，仅在确实缺失时提示执行：
   ```bash
-  uv tool install --force --with socksio "litellm[proxy]>=1.108.0"
+  uv tool install --force --with socksio "litellm[proxy,extra-proxy]>=1.108.0"
   ```
 
 ## 开发与代码规范
