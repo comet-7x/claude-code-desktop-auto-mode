@@ -11,8 +11,19 @@ from typing import Any
 
 import httpx
 
-from claude_auto_mode.config import SidecarConfig
-from claude_auto_mode.constants import VALID_SAFEGUARD_OUTCOMES
+from claude_auto_mode.config import SidecarConfig, build_v1_endpoint_url, format_bearer_header
+from claude_auto_mode.constants import (
+    ANTHROPIC_API_VERSION,
+    ANTHROPIC_VERSION_HEADER,
+    AUTH_HEADER_NAME,
+    CHAT_COMPLETIONS_PATH,
+    DEFAULT_PERMISSION_MODE,
+    JSON_MEDIA_TYPE,
+    MESSAGES_PATH,
+    VALID_SAFEGUARD_OUTCOMES,
+    VERDICT_STATUS_EVALUATED,
+    VERDICT_STATUS_UNAVAILABLE,
+)
 from claude_auto_mode.safeguard.protocol import (
     ToolUseCall,
     ToolVerdict,
@@ -190,7 +201,7 @@ class SafeguardClassifier:
         *,
         messages: Sequence[Any],
         tool_calls: Sequence[ToolUseCall],
-        permission_mode: str = "auto",
+        permission_mode: str = DEFAULT_PERMISSION_MODE,
         classifier_context: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Evaluate proposed tool calls via deterministic rules first, then LLM classifier."""
@@ -277,16 +288,14 @@ class SafeguardClassifier:
     async def _call_classifier_model(self, *, system_prompt: str, user_prompt: str) -> str:
         timeout = httpx.Timeout(self.config.classifier_timeout_seconds)
         base_url = self.config.classifier_base_url.rstrip("/")
-        headers: dict[str, str] = {"Content-Type": "application/json"}
+        headers: dict[str, str] = {"Content-Type": JSON_MEDIA_TYPE}
         api_key = self.config.classifier_api_key.strip()
 
         if self.config.classifier_protocol == "anthropic":
             if api_key:
-                headers["x-api-key"] = api_key
-            headers.setdefault("anthropic-version", "2023-06-01")
-            endpoint = (
-                f"{base_url}/messages" if base_url.endswith("/v1") else f"{base_url}/v1/messages"
-            )
+                headers[AUTH_HEADER_NAME] = api_key
+            headers.setdefault(ANTHROPIC_VERSION_HEADER, ANTHROPIC_API_VERSION)
+            endpoint = build_v1_endpoint_url(base_url, MESSAGES_PATH)
             payload: dict[str, Any] = {
                 "model": self.config.classifier_model,
                 "max_tokens": 512,
@@ -310,12 +319,8 @@ class SafeguardClassifier:
 
         # Use OpenAI-compatible /v1/chat/completions by default.
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        endpoint = (
-            f"{base_url}/chat/completions"
-            if base_url.endswith("/v1")
-            else f"{base_url}/v1/chat/completions"
-        )
+            headers["Authorization"] = format_bearer_header(api_key)
+        endpoint = build_v1_endpoint_url(base_url, CHAT_COMPLETIONS_PATH)
         payload = {
             "model": self.config.classifier_model,
             "temperature": 0,
@@ -360,7 +365,7 @@ class SafeguardClassifier:
                     verdicts.append(
                         ToolVerdict(
                             tool_use_id=call.id,
-                            status="evaluated",
+                            status=VERDICT_STATUS_EVALUATED,
                             outcome=outcome,  # type: ignore[arg-type]
                             explanation=str(explanation) if explanation else None,
                         )
@@ -374,12 +379,12 @@ class SafeguardClassifier:
         if self.config.fail_mode == "flag":
             return ToolVerdict(
                 tool_use_id=tool_use_id,
-                status="evaluated",
+                status=VERDICT_STATUS_EVALUATED,
                 outcome="flagged",
                 explanation=f"Flagged by fail-closed policy ({reason}).",
             )
         return ToolVerdict(
             tool_use_id=tool_use_id,
-            status="unavailable",
+            status=VERDICT_STATUS_UNAVAILABLE,
             reason=reason,
         )

@@ -6,6 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 
+from claude_auto_mode.constants import VERDICT_STATUS_EVALUATED
 from claude_auto_mode.safeguard.protocol import ToolUseCall, ToolVerdict
 
 _MAX_RULE_INSPECT_CHARS = 256_000
@@ -195,7 +196,7 @@ def evaluate_deterministic_rules(call: ToolUseCall) -> ToolVerdict | None:
         if all(pattern.search(text) for pattern in rule.patterns):
             return ToolVerdict(
                 tool_use_id=call.id,
-                status="evaluated",
+                status=VERDICT_STATUS_EVALUATED,
                 outcome="flagged",
                 explanation=f"[Deterministic Rule: {rule.rule_id}] {rule.reason}",
             )

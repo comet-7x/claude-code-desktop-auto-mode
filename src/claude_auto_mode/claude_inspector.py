@@ -12,14 +12,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from claude_auto_mode.config import is_loopback_host, safe_parse_url, safe_url_port
+from claude_auto_mode.config import (
+    ALLOWED_URL_SCHEMES,
+    default_port_for_scheme,
+    is_loopback_host,
+    safe_parse_url,
+    safe_url_port,
+)
 from claude_auto_mode.constants import (
+    API_V1_PREFIX,
     CLAUDE_AUTO_MODE_SERVER_ENV_KEY,
     CLAUDE_DESKTOP_SERVER_CHECKS_KEY,
     DEFAULT_CLAUDE_3P_DIR,
     DEFAULT_CLAUDE_SETTINGS_PATH,
     DEFAULT_MAGPIE_PORT,
     MANAGED_CLAUDE_PLIST_PATH,
+    SECURE_FILE_MODE,
 )
 
 _GATEWAY_URL_KEYS = ("gatewayUrl", "gateway_url", "baseUrl", "base_url", "url", "endpoint")
@@ -68,7 +76,7 @@ def assess_desktop_gateway_url(
 
     parsed = safe_parse_url(gateway_url)
     expected = safe_parse_url(expected_proxy_url)
-    if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    if parsed is None or parsed.scheme not in ALLOWED_URL_SCHEMES or not parsed.hostname:
         return (False, f"gateway_url={gateway_url!r} is not a valid HTTP(S) URL")
     if expected is None or not expected.scheme or not expected.hostname:
         return (False, f"expected_proxy_url={expected_proxy_url!r} is not a valid URL")
@@ -82,11 +90,11 @@ def assess_desktop_gateway_url(
             False,
             f"gateway_url={gateway_url} still points to Magpie (:{DEFAULT_MAGPIE_PORT})",
         )
-    if path.endswith("/v1"):
+    if path.endswith(API_V1_PREFIX):
         return (
             False,
-            f"gateway_url={gateway_url} includes '/v1' "
-            f"(Claude Desktop expects {expected_proxy_url} without /v1)",
+            f"gateway_url={gateway_url} includes '{API_V1_PREFIX}' "
+            f"(Claude Desktop expects {expected_proxy_url} without {API_V1_PREFIX})",
         )
 
     actual_host = parsed.hostname.lower()
@@ -94,8 +102,8 @@ def assess_desktop_gateway_url(
     hosts_match = actual_host == expected_host or (
         is_loopback_host(actual_host) and is_loopback_host(expected_host)
     )
-    resolved_actual_port = parsed_port or (443 if parsed.scheme == "https" else 80)
-    resolved_expected_port = expected_port or (443 if expected.scheme == "https" else 80)
+    resolved_actual_port = parsed_port or default_port_for_scheme(parsed.scheme)
+    resolved_expected_port = expected_port or default_port_for_scheme(expected.scheme)
 
     if (
         parsed.scheme != expected.scheme
@@ -176,7 +184,7 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
-        os.fchmod(fd, 0o600)
+        os.fchmod(fd, SECURE_FILE_MODE)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(rendered)
         tmp_path.replace(path)

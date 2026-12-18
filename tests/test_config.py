@@ -11,9 +11,13 @@ from claude_auto_mode.config import (
     SidecarConfig,
     build_clean_subprocess_env,
     build_litellm_config,
+    build_v1_endpoint_url,
+    default_port_for_scheme,
     detect_config_engine,
     detect_proxy_env_vars,
     engine_config_targets_loopback_only,
+    ensure_v1_base_url,
+    format_bearer_header,
     generate_master_key,
     has_socks_proxy_env,
     is_loopback_url,
@@ -21,9 +25,17 @@ from claude_auto_mode.config import (
     mask_secret,
     normalize_openai_model_for_litellm,
     sanitize_url_for_display,
+    strip_v1_suffix,
     validate_litellm_config,
     validate_sidecar_config,
     write_yaml_file,
+)
+from claude_auto_mode.constants import (
+    CHAT_COMPLETIONS_PATH,
+    EXAMPLE_LITELLM_MASTER_KEYS,
+    EXAMPLE_SIDECAR_MASTER_KEYS,
+    MESSAGES_PATH,
+    SECURE_FILE_MODE,
 )
 
 
@@ -58,7 +70,7 @@ def test_validate_litellm_detects_classifier_mismatch_and_magpie_prefix() -> Non
             }
         ],
         "general_settings": {
-            "master_key": "sk-local-litellm-1234",
+            "master_key": next(iter(sorted(EXAMPLE_LITELLM_MASTER_KEYS))),
             "safeguards_classifier_model": "typo-model-name",
         },
     }
@@ -79,7 +91,7 @@ def test_sidecar_config_yaml_roundtrip_and_permissions(tmp_path: Path) -> None:
     )
     dest = tmp_path / "nested" / "sidecar.yaml"
     write_yaml_file(dest, cfg.to_dict())
-    assert (dest.stat().st_mode & 0o777) == 0o600
+    assert (dest.stat().st_mode & 0o777) == SECURE_FILE_MODE
 
     loaded = SidecarConfig.from_dict(load_yaml_file(dest))
     assert loaded.classifier_model == "gpt-4o-mini"
@@ -253,7 +265,32 @@ def test_sidecar_strict_from_dict_literal_limits_and_classifier_key_isolation() 
     }.issubset(bad_codes)
 
     example_sidecar = SidecarConfig(
-        master_key="sk-local-sidecar-change-me",
+        master_key=next(iter(sorted(EXAMPLE_SIDECAR_MASTER_KEYS))),
         classifier_model="gpt-4o-mini",
     )
     assert "DEFAULT_MASTER_KEY" in {i.code for i in validate_sidecar_config(example_sidecar)}
+
+
+def test_shared_url_and_scheme_helpers() -> None:
+    assert default_port_for_scheme("https") == 443
+    assert default_port_for_scheme("http") == 80
+    assert default_port_for_scheme("socks5h") == 1080
+    assert strip_v1_suffix("http://127.0.0.1:3425/v1/") == "http://127.0.0.1:3425"
+    assert ensure_v1_base_url("http://127.0.0.1:3425/") == "http://127.0.0.1:3425/v1"
+    assert (
+        build_v1_endpoint_url("http://127.0.0.1:4000", MESSAGES_PATH)
+        == "http://127.0.0.1:4000/v1/messages"
+    )
+    assert (
+        build_v1_endpoint_url("http://127.0.0.1:4000/v1", MESSAGES_PATH)
+        == "http://127.0.0.1:4000/v1/messages"
+    )
+    assert (
+        build_v1_endpoint_url("http://127.0.0.1:4000/v1/messages", MESSAGES_PATH)
+        == "http://127.0.0.1:4000/v1/messages"
+    )
+    assert (
+        build_v1_endpoint_url("http://127.0.0.1:3425/v1", CHAT_COMPLETIONS_PATH)
+        == "http://127.0.0.1:3425/v1/chat/completions"
+    )
+    assert format_bearer_header("tok-1") == "Bearer tok-1"

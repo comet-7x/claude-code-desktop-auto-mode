@@ -18,6 +18,9 @@ import httpx
 from claude_auto_mode.config import (
     PROXY_ENV_VARS,
     build_clean_subprocess_env,
+    build_v1_endpoint_url,
+    default_port_for_scheme,
+    format_bearer_header,
     is_loopback_url,
     safe_parse_url,
     safe_url_port,
@@ -25,16 +28,25 @@ from claude_auto_mode.config import (
     validate_http_url,
 )
 from claude_auto_mode.constants import (
+    ANTHROPIC_API_VERSION,
+    ANTHROPIC_VERSION_HEADER,
+    AUTH_HEADER_NAME,
     CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS,
+    DEFAULT_PERMISSION_MODE,
+    HTTP_OK,
+    JSON_MEDIA_TYPE,
+    MESSAGES_PATH,
     MIN_LITELLM_VERSION,
+    MODELS_PATH,
     RECOMMENDED_LITELLM_VERSION,
+    SAFEGUARD_STATUS_AVAILABLE,
     SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
     SAFEGUARDS_BETA_HEADER,
     VALID_SAFEGUARD_OUTCOMES,
+    VERDICT_STATUS_EVALUATED,
 )
 from claude_auto_mode.safeguard.protocol import SseFrame, SseStreamAccumulator
 
-_HTTP_OK = 200
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _LITELLM_VERSION_LINE_RE = re.compile(
     r"^\s*LiteLLM:\s*Current\s+Version\s*=\s*(\d+)\.(\d+)\.(\d+)\b",
@@ -261,13 +273,7 @@ def check_configured_proxy_reachability(
             continue
         port = safe_url_port(parsed)
         if port is None:
-            scheme = parsed.scheme.lower() if parsed is not None else "http"
-            if scheme.startswith("socks"):
-                port = 1080
-            elif scheme == "https":
-                port = 443
-            else:
-                port = 80
+            port = default_port_for_scheme(parsed.scheme if parsed is not None else "http")
         try:
             with socket.create_connection((host, port), timeout=timeout_seconds):
                 reachable.append(name)
@@ -278,21 +284,14 @@ def check_configured_proxy_reachability(
 
 def _resolve_gateway_endpoint(
     base_url: str,
-    leaf: str,
+    resource_path: str,
 ) -> tuple[str | None, str, str | None]:
     """Validate base_url and return (endpoint_or_None, sanitized_display_url, error_or_None)."""
     cleaned = base_url.strip()
     url_issues = validate_http_url(cleaned, field_name="gateway URL")
     if url_issues:
         return None, sanitize_url_for_display(cleaned), url_issues[0].message
-    normalized = cleaned.rstrip("/")
-    v1_leaf = f"/v1/{leaf}"
-    if normalized.endswith(v1_leaf):
-        endpoint = normalized
-    elif normalized.endswith("/v1"):
-        endpoint = f"{normalized}/{leaf}"
-    else:
-        endpoint = f"{normalized}{v1_leaf}"
+    endpoint = build_v1_endpoint_url(cleaned, resource_path)
     parsed_ep = safe_parse_url(endpoint)
     safe_origin = sanitize_url_for_display(endpoint)
     safe_display = f"{safe_origin}{parsed_ep.path}" if parsed_ep is not None else safe_origin
@@ -314,7 +313,7 @@ async def discover_gateway_models(
     timeout_seconds: float = 5.0,
 ) -> ModelDiscoveryResult:
     """Fetch available model IDs from GET {base_url}/v1/models."""
-    endpoint, safe_display, url_err = _resolve_gateway_endpoint(base_url, "models")
+    endpoint, safe_display, url_err = _resolve_gateway_endpoint(base_url, MODELS_PATH)
     if endpoint is None:
         return ModelDiscoveryResult(
             reachable=False,
@@ -324,8 +323,8 @@ async def discover_gateway_models(
 
     headers: dict[str, str] = {}
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-        headers["x-api-key"] = api_key
+        headers["Authorization"] = format_bearer_header(api_key)
+        headers[AUTH_HEADER_NAME] = api_key
 
     owns_client = client is None
     active_client: httpx.AsyncClient | None = client
@@ -336,7 +335,7 @@ async def discover_gateway_models(
                 trust_env=not is_loopback_url(endpoint),
             )
         resp = await active_client.get(endpoint, headers=headers)
-        if resp.status_code != _HTTP_OK:
+        if resp.status_code != HTTP_OK:
             return ModelDiscoveryResult(
                 reachable=True,
                 url=safe_display,
@@ -377,7 +376,7 @@ def _build_probe_payload(*, model: str, stream: bool) -> dict[str, Any]:
                 "type": SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
                 "classifier_context": {
                     "v": 1,
-                    "permission_mode": "auto",
+                    "permission_mode": DEFAULT_PERMISSION_MODE,
                 },
             }
         ],
@@ -470,7 +469,7 @@ def _collect_invalid_verdicts(
         if verdict is None:
             invalid.append(f"{tid}:missing")
             continue
-        if verdict.get("type") != "evaluated":
+        if verdict.get("type") != VERDICT_STATUS_EVALUATED:
             invalid.append(f"{tid}:type={verdict.get('type')!r}")
             continue
         outcome = verdict.get("outcome")
@@ -518,7 +517,7 @@ def _evaluate_probe_results(
         )
 
     status_type, tool_verdicts = _extract_tool_verdicts(target_entry)
-    if status_type != "available":
+    if status_type != SAFEGUARD_STATUS_AVAILABLE:
         return SafeguardProbeResult(
             ok=False,
             stream=stream,
@@ -530,7 +529,8 @@ def _evaluate_probe_results(
             warnings=warnings,
             raw_safeguard_results=raw_dicts,
             error=(
-                f"Gateway returned safeguard status '{status_type}' instead of 'available'. "
+                f"Gateway returned safeguard status '{status_type}' "
+                f"instead of '{SAFEGUARD_STATUS_AVAILABLE}'. "
                 "Verify safeguards_classifier_model matches model_list verbatim."
             ),
         )
@@ -619,7 +619,7 @@ async def _execute_non_streaming_probe(
 ) -> SafeguardProbeResult:
     resp = await client.post(spec.endpoint, headers=spec.headers, json=spec.payload)
     elapsed = time.monotonic() - spec.started
-    if resp.status_code != _HTTP_OK:
+    if resp.status_code != HTTP_OK:
         return SafeguardProbeResult(
             ok=False,
             stream=False,
@@ -647,7 +647,7 @@ async def _execute_streaming_probe(
     async with client.stream(
         "POST", spec.endpoint, headers=spec.headers, json=spec.payload
     ) as resp:
-        if resp.status_code != _HTTP_OK:
+        if resp.status_code != HTTP_OK:
             raw_err = await resp.aread()
             elapsed = time.monotonic() - spec.started
             err_preview = raw_err.decode("utf-8", errors="replace")[:300]
@@ -667,7 +667,7 @@ async def _execute_streaming_probe(
         safeguard_results=found_results,
         expected_tool_ids=[call.id for call in accumulator.completed_tool_uses],
         stream=True,
-        status_code=_HTTP_OK,
+        status_code=HTTP_OK,
         elapsed=elapsed,
     )
 
@@ -680,7 +680,7 @@ async def verify_safeguard_roundtrip(
 ) -> SafeguardProbeResult:
     """Send a synthetic Auto Mode /v1/messages call and validate safeguard_results."""
     opts = options or SafeguardProbeOptions()
-    endpoint, safe_display, url_err = _resolve_gateway_endpoint(proxy_base_url, "messages")
+    endpoint, safe_display, url_err = _resolve_gateway_endpoint(proxy_base_url, MESSAGES_PATH)
     if endpoint is None:
         return SafeguardProbeResult(
             ok=False,
@@ -691,13 +691,13 @@ async def verify_safeguard_roundtrip(
         )
 
     headers = {
-        "Content-Type": "application/json",
-        "anthropic-version": "2023-06-01",
+        "Content-Type": JSON_MEDIA_TYPE,
+        ANTHROPIC_VERSION_HEADER: ANTHROPIC_API_VERSION,
         "anthropic-beta": SAFEGUARDS_BETA_HEADER,
     }
     if opts.api_key:
-        headers["x-api-key"] = opts.api_key
-        headers["Authorization"] = f"Bearer {opts.api_key}"
+        headers[AUTH_HEADER_NAME] = opts.api_key
+        headers["Authorization"] = format_bearer_header(opts.api_key)
 
     spec = _ProbeRequestSpec(
         endpoint=endpoint,

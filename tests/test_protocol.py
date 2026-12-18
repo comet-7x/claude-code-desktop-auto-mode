@@ -6,6 +6,11 @@ import json
 
 import pytest
 
+from claude_auto_mode.constants import (
+    ANTHROPIC_API_VERSION,
+    ANTHROPIC_VERSION_HEADER,
+    SAFEGUARDS_BETA_HEADER,
+)
 from claude_auto_mode.safeguard.protocol import (
     SseBufferOverflowError,
     SseFrame,
@@ -23,8 +28,8 @@ from tests.conftest import make_sse_bytes
 
 def test_inspect_and_strip_safeguard_request() -> None:
     headers = {
-        "Anthropic-Beta": "prompt-caching-2024-07-31, dangerous-tool-use-2026-09-03",
-        "anthropic-version": "2023-06-01",
+        "Anthropic-Beta": f"prompt-caching-2024-07-31, {SAFEGUARDS_BETA_HEADER}",
+        ANTHROPIC_VERSION_HEADER: ANTHROPIC_API_VERSION,
     }
     body = {
         "model": "my-coding-model",

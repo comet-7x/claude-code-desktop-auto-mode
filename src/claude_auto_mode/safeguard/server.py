@@ -21,9 +21,24 @@ from starlette.routing import Route
 
 from claude_auto_mode.config import (
     SidecarConfig,
+    format_bearer_header,
     is_loopback_url,
     sanitize_url_for_display,
     validate_sidecar_config,
+)
+from claude_auto_mode.constants import (
+    AUTH_HEADER_NAME,
+    BEARER_PREFIX,
+    HTTP_BAD_GATEWAY,
+    HTTP_BAD_REQUEST,
+    HTTP_OK,
+    HTTP_PAYLOAD_TOO_LARGE,
+    HTTP_TOO_MANY_REQUESTS,
+    HTTP_UNAUTHORIZED,
+    JSON_MEDIA_TYPE,
+    MESSAGES_PATH,
+    MODELS_PATH,
+    SSE_MEDIA_TYPE,
 )
 from claude_auto_mode.safeguard.classifier import SafeguardClassifier
 from claude_auto_mode.safeguard.protocol import (
@@ -44,18 +59,11 @@ from claude_auto_mode.safeguard.protocol import (
 
 logger = logging.getLogger(__name__)
 
-_HTTP_OK = 200
-_HTTP_BAD_REQUEST = 400
-_HTTP_UNAUTHORIZED = 401
-_HTTP_PAYLOAD_TOO_LARGE = 413
-_HTTP_TOO_MANY_REQUESTS = 429
-_HTTP_BAD_GATEWAY = 502
-
 _RATE_WINDOW_SECONDS = 60.0
 _UPSTREAM_TIMEOUT_SECONDS = 300.0
 _CONNECT_TIMEOUT_SECONDS = 10.0
 _CLASSIFIER_TIMEOUT_BUFFER_SECONDS = 5.0
-_BEARER_PREFIX = "bearer "
+_BEARER_LOWER_PREFIX = BEARER_PREFIX.lower()
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -210,19 +218,19 @@ def _upstream_connection_error(upstream_url: str, exc: httpx.RequestError) -> JS
     safe_url = sanitize_url_for_display(upstream_url)
     logger.warning("Upstream connection error (%s): %s", safe_url, type(exc).__name__)
     return _anthropic_error(
-        _HTTP_BAD_GATEWAY,
+        HTTP_BAD_GATEWAY,
         "api_connection_error",
         f"Failed to reach upstream gateway at {safe_url}.",
     )
 
 
 def _extract_client_token(headers: Mapping[str, str]) -> str | None:
-    x_api_key = headers.get("x-api-key")
+    x_api_key = headers.get(AUTH_HEADER_NAME)
     if x_api_key:
         return x_api_key.strip()
     auth = headers.get("authorization")
-    if auth and auth.lower().startswith(_BEARER_PREFIX):
-        return auth[len(_BEARER_PREFIX) :].strip()
+    if auth and auth.lower().startswith(_BEARER_LOWER_PREFIX):
+        return auth[len(BEARER_PREFIX) :].strip()
     return None
 
 
@@ -244,15 +252,15 @@ def _prepare_upstream_headers(
     for key, value in incoming.items():
         lower = key.lower()
         # Strip hop-by-hop and inbound auth headers so client tokens never leak upstream.
-        if lower in _HOP_BY_HOP_HEADERS or lower in ("x-api-key", "authorization"):
+        if lower in _HOP_BY_HOP_HEADERS or lower in (AUTH_HEADER_NAME, "authorization"):
             continue
         forwarded[key] = value
 
     # Request uncompressed responses so response headers never contradict rewritten payloads.
     forwarded["accept-encoding"] = "identity"
     if config.upstream_api_key:
-        forwarded["x-api-key"] = config.upstream_api_key
-        forwarded["authorization"] = f"Bearer {config.upstream_api_key}"
+        forwarded[AUTH_HEADER_NAME] = config.upstream_api_key
+        forwarded["authorization"] = format_bearer_header(config.upstream_api_key)
 
     return forwarded
 
@@ -285,12 +293,12 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
 
 def _admit_request(request: Request, config: SidecarConfig) -> JSONResponse | None:
     if not _is_authorized(request.headers, config):
-        return _anthropic_error(_HTTP_UNAUTHORIZED, "authentication_error", "Invalid API key.")
+        return _anthropic_error(HTTP_UNAUTHORIZED, "authentication_error", "Invalid API key.")
     guard: _RateAndConcurrencyGuard = request.app.state.guard
     if not guard.check_rate_limit():
         logger.warning("Sidecar RPM rate limit exceeded (%d rpm)", config.rate_limit_rpm)
         return _anthropic_error(
-            _HTTP_TOO_MANY_REQUESTS,
+            HTTP_TOO_MANY_REQUESTS,
             "rate_limit_error",
             "Local gateway RPM rate limit exceeded.",
             headers={"Retry-After": "5"},
@@ -300,7 +308,7 @@ def _admit_request(request: Request, config: SidecarConfig) -> JSONResponse | No
             "Sidecar concurrency limit reached (%d in-flight)", config.max_concurrent_requests
         )
         return _anthropic_error(
-            _HTTP_TOO_MANY_REQUESTS,
+            HTTP_TOO_MANY_REQUESTS,
             "overloaded_error",
             "Local gateway max_concurrent_requests reached.",
             headers={"Retry-After": "1"},
@@ -316,7 +324,7 @@ async def _read_body_or_error(request: Request, config: SidecarConfig) -> bytes 
             "Rejected oversized request body (> %d bytes)", config.max_request_body_bytes
         )
         return _anthropic_error(
-            _HTTP_PAYLOAD_TOO_LARGE,
+            HTTP_PAYLOAD_TOO_LARGE,
             "invalid_request_error",
             f"Request body exceeds limit of {config.max_request_body_bytes} bytes.",
         )
@@ -327,11 +335,11 @@ def _parse_json_object_body(raw_body: bytes) -> dict[str, Any] | JSONResponse:
         body_obj = json.loads(raw_body)
     except json.JSONDecodeError:
         return _anthropic_error(
-            _HTTP_BAD_REQUEST, "invalid_request_error", "Request body must be valid JSON."
+            HTTP_BAD_REQUEST, "invalid_request_error", "Request body must be valid JSON."
         )
     if not isinstance(body_obj, dict):
         return _anthropic_error(
-            _HTTP_BAD_REQUEST, "invalid_request_error", "JSON body must be an object."
+            HTTP_BAD_REQUEST, "invalid_request_error", "JSON body must be an object."
         )
     return body_obj
 
@@ -371,13 +379,13 @@ async def _read_non_sse_upstream_response(
     finally:
         await upstream_resp.aclose()
 
-    if reject_200_non_sse and upstream_resp.status_code == _HTTP_OK:
+    if reject_200_non_sse and upstream_resp.status_code == HTTP_OK:
         logger.warning(
             "Upstream returned non-SSE 200 (%s) for streaming safeguard request",
             content_type,
         )
         return _anthropic_error(
-            _HTTP_BAD_GATEWAY,
+            HTTP_BAD_GATEWAY,
             "api_error",
             "Upstream returned non-SSE 200 response for streaming safeguard request.",
         )
@@ -385,12 +393,12 @@ async def _read_non_sse_upstream_response(
         content=body,
         status_code=upstream_resp.status_code,
         headers=_filter_response_headers(upstream_resp.headers),
-        media_type=content_type or "application/json",
+        media_type=content_type or JSON_MEDIA_TYPE,
     )
 
 
 async def _stream_passthrough(spec: _SafeguardStreamSpec) -> Response:
-    target_url = f"{spec.config.upstream_base_url}/v1/messages"
+    target_url = f"{spec.config.upstream_base_url}{MESSAGES_PATH}"
     req = spec.client.build_request(
         "POST", target_url, headers=spec.upstream_headers, json=spec.upstream_body
     )
@@ -398,7 +406,7 @@ async def _stream_passthrough(spec: _SafeguardStreamSpec) -> Response:
         upstream_resp = await spec.client.send(req, stream=True)
     except httpx.RequestError as exc:
         return _upstream_connection_error(spec.config.upstream_base_url, exc)
-    if upstream_resp.status_code != _HTTP_OK:
+    if upstream_resp.status_code != HTTP_OK:
         return await _read_non_sse_upstream_response(
             upstream_resp, upstream_base_url=spec.config.upstream_base_url
         )
@@ -415,7 +423,7 @@ async def _stream_passthrough(spec: _SafeguardStreamSpec) -> Response:
         body_iter(),
         status_code=upstream_resp.status_code,
         headers=_filter_response_headers(upstream_resp.headers),
-        media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
+        media_type=upstream_resp.headers.get("content-type", SSE_MEDIA_TYPE),
     )
 
 
@@ -461,7 +469,7 @@ async def _stream_sse_events(
 
 
 async def _stream_with_safeguards(spec: _SafeguardStreamSpec) -> Response:
-    target_url = f"{spec.config.upstream_base_url}/v1/messages"
+    target_url = f"{spec.config.upstream_base_url}{MESSAGES_PATH}"
     req = spec.client.build_request(
         "POST", target_url, headers=spec.upstream_headers, json=spec.upstream_body
     )
@@ -470,7 +478,7 @@ async def _stream_with_safeguards(spec: _SafeguardStreamSpec) -> Response:
     except httpx.RequestError as exc:
         return _upstream_connection_error(spec.config.upstream_base_url, exc)
     content_type = upstream_resp.headers.get("content-type", "")
-    if upstream_resp.status_code != _HTTP_OK or "text/event-stream" not in content_type:
+    if upstream_resp.status_code != HTTP_OK or SSE_MEDIA_TYPE not in content_type:
         return await _read_non_sse_upstream_response(
             upstream_resp,
             upstream_base_url=spec.config.upstream_base_url,
@@ -485,22 +493,22 @@ async def _stream_with_safeguards(spec: _SafeguardStreamSpec) -> Response:
     )
     return StreamingResponse(
         _stream_sse_events(upstream_resp, processor, spec.on_close),
-        status_code=_HTTP_OK,
+        status_code=HTTP_OK,
         headers=_filter_response_headers(upstream_resp.headers),
-        media_type="text/event-stream",
+        media_type=SSE_MEDIA_TYPE,
     )
 
 
 async def _parse_safeguard_json_response(
     upstream_resp: httpx.Response, content_type: str
 ) -> dict[str, Any] | JSONResponse:
-    if "application/json" not in content_type:
+    if JSON_MEDIA_TYPE not in content_type:
         logger.warning(
             "Upstream returned non-JSON 200 (%s) for safeguard-enabled request",
             content_type,
         )
         return _anthropic_error(
-            _HTTP_BAD_GATEWAY,
+            HTTP_BAD_GATEWAY,
             "api_error",
             "Upstream returned non-JSON 200 response for safeguard request.",
         )
@@ -509,7 +517,7 @@ async def _parse_safeguard_json_response(
     except ValueError:
         logger.warning("Upstream returned malformed JSON on 200 response")
         return _anthropic_error(
-            _HTTP_BAD_GATEWAY,
+            HTTP_BAD_GATEWAY,
             "api_error",
             "Upstream returned malformed JSON on 200 safeguard-enabled response.",
         )
@@ -518,7 +526,7 @@ async def _parse_safeguard_json_response(
             "Upstream returned non-object JSON (%s) on 200 response", type(data).__name__
         )
         return _anthropic_error(
-            _HTTP_BAD_GATEWAY,
+            HTTP_BAD_GATEWAY,
             "api_error",
             "Upstream returned non-object JSON for safeguard-enabled request.",
         )
@@ -526,7 +534,7 @@ async def _parse_safeguard_json_response(
 
 
 async def _handle_non_streaming_messages(spec: _SafeguardStreamSpec) -> Response:
-    target_url = f"{spec.config.upstream_base_url}/v1/messages"
+    target_url = f"{spec.config.upstream_base_url}{MESSAGES_PATH}"
     try:
         upstream_resp = await spec.client.post(
             target_url, headers=spec.upstream_headers, json=spec.upstream_body
@@ -535,8 +543,8 @@ async def _handle_non_streaming_messages(spec: _SafeguardStreamSpec) -> Response
         return _upstream_connection_error(spec.config.upstream_base_url, exc)
 
     resp_headers = _filter_response_headers(upstream_resp.headers)
-    content_type = upstream_resp.headers.get("content-type", "application/json")
-    if upstream_resp.status_code != _HTTP_OK or not spec.safeguard_ctx.enabled:
+    content_type = upstream_resp.headers.get("content-type", JSON_MEDIA_TYPE)
+    if upstream_resp.status_code != HTTP_OK or not spec.safeguard_ctx.enabled:
         return Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,
@@ -560,7 +568,7 @@ async def _handle_non_streaming_messages(spec: _SafeguardStreamSpec) -> Response
         else:
             results = build_safeguard_results([])
         parsed_or_err["safeguard_results"] = results
-    return JSONResponse(parsed_or_err, status_code=_HTTP_OK, headers=resp_headers)
+    return JSONResponse(parsed_or_err, status_code=HTTP_OK, headers=resp_headers)
 
 
 async def _healthz(_request: Request) -> JSONResponse:
@@ -577,7 +585,7 @@ async def _list_models(request: Request) -> Response:
     try:
         client: httpx.AsyncClient = request.app.state.http_client
         headers = _prepare_upstream_headers(request.headers, config)
-        target_url = f"{config.upstream_base_url}/v1/models"
+        target_url = f"{config.upstream_base_url}{MODELS_PATH}"
         try:
             upstream_resp = await client.get(
                 target_url,
@@ -588,14 +596,14 @@ async def _list_models(request: Request) -> Response:
             return _upstream_connection_error(config.upstream_base_url, exc)
 
         resp_headers = _filter_response_headers(upstream_resp.headers)
-        content_type = upstream_resp.headers.get("content-type", "application/json")
-        if "application/json" in content_type and upstream_resp.status_code == _HTTP_OK:
+        content_type = upstream_resp.headers.get("content-type", JSON_MEDIA_TYPE)
+        if JSON_MEDIA_TYPE in content_type and upstream_resp.status_code == HTTP_OK:
             try:
                 aliased = _inject_model_aliases(upstream_resp.json(), config.model_aliases)
             except ValueError:
                 aliased = None
             if aliased is not None:
-                return JSONResponse(aliased, status_code=_HTTP_OK, headers=resp_headers)
+                return JSONResponse(aliased, status_code=HTTP_OK, headers=resp_headers)
         return Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,
@@ -671,9 +679,9 @@ async def _handle_messages(request: Request) -> Response:
 
 
 async def _proxy_fallback(request: Request) -> Response:
-    if request.url.path.rstrip("/") == "/v1/messages" and request.method == "POST":
+    if request.url.path.rstrip("/") == MESSAGES_PATH and request.method == "POST":
         return await _handle_messages(request)
-    if request.url.path.rstrip("/") == "/v1/models" and request.method == "GET":
+    if request.url.path.rstrip("/") == MODELS_PATH and request.method == "GET":
         return await _list_models(request)
 
     config: SidecarConfig = request.app.state.config
@@ -784,10 +792,10 @@ def create_sidecar_app(
         Route("/health/", _healthz, methods=["GET"]),
         Route("/healthz", _healthz, methods=["GET"]),
         Route("/healthz/", _healthz, methods=["GET"]),
-        Route("/v1/models", _list_models, methods=["GET"]),
-        Route("/v1/models/", _list_models, methods=["GET"]),
-        Route("/v1/messages", _handle_messages, methods=["POST"]),
-        Route("/v1/messages/", _handle_messages, methods=["POST"]),
+        Route(MODELS_PATH, _list_models, methods=["GET"]),
+        Route(f"{MODELS_PATH}/", _list_models, methods=["GET"]),
+        Route(MESSAGES_PATH, _handle_messages, methods=["POST"]),
+        Route(f"{MESSAGES_PATH}/", _handle_messages, methods=["POST"]),
         Route("/{path:path}", _proxy_fallback, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
     ]
     lifespan = _build_lifespan(

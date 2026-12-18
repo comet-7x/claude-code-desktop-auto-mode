@@ -10,8 +10,12 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from claude_auto_mode.constants import (
+    DEFAULT_PERMISSION_MODE,
+    SAFEGUARD_STATUS_AVAILABLE,
     SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
     SAFEGUARDS_BETA_HEADER,
+    VERDICT_STATUS_EVALUATED,
+    VERDICT_STATUS_UNAVAILABLE,
 )
 
 VerdictStatus = Literal["evaluated", "unavailable"]
@@ -44,20 +48,20 @@ class ToolVerdict:
     reason: str | None = None
 
     def __post_init__(self) -> None:
-        if self.status == "evaluated" and self.outcome is None:
+        if self.status == VERDICT_STATUS_EVALUATED and self.outcome is None:
             raise ValueError("Evaluated ToolVerdict requires an explicit outcome.")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize verdict into Anthropic safeguard_results tool_uses entry format."""
-        if self.status == "evaluated":
+        if self.status == VERDICT_STATUS_EVALUATED:
             payload: dict[str, Any] = {
-                "type": "evaluated",
+                "type": VERDICT_STATUS_EVALUATED,
                 "outcome": self.outcome or "flagged",
             }
             if self.explanation:
                 payload["explanation"] = self.explanation
             return payload
-        payload = {"type": "unavailable"}
+        payload = {"type": VERDICT_STATUS_UNAVAILABLE}
         if self.reason:
             payload["reason"] = self.reason
         return payload
@@ -81,11 +85,11 @@ _MAX_CONTEXT_DEPTH = 3
 
 def _sanitize_permission_mode(raw: object) -> str:
     if not isinstance(raw, str):
-        return "auto"
+        return DEFAULT_PERMISSION_MODE
     cleaned = raw.strip()
     if _PERMISSION_MODE_RE.fullmatch(cleaned):
         return cleaned
-    return "auto"
+    return DEFAULT_PERMISSION_MODE
 
 
 def _sanitize_context_string(text: str, *, max_len: int = _MAX_CONTEXT_STRING_CHARS) -> str:
@@ -127,7 +131,7 @@ class SafeguardRequestContext:
     """Extracted safeguard metadata from an incoming /v1/messages request."""
 
     enabled: bool
-    permission_mode: str = "auto"
+    permission_mode: str = DEFAULT_PERMISSION_MODE
     has_beta_header: bool = False
     has_safeguards_body: bool = False
     classifier_context: dict[str, Any] = field(default_factory=dict)
@@ -142,13 +146,13 @@ def parse_beta_header(header_value: str | None) -> list[str]:
 
 def _extract_classifier_context(safeguards: object) -> tuple[bool, str, dict[str, Any]]:
     if not isinstance(safeguards, list):
-        return False, "auto", {}
+        return False, DEFAULT_PERMISSION_MODE, {}
     for entry in safeguards:
         if not isinstance(entry, dict) or entry.get("type") != SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
             continue
         ctx = entry.get("classifier_context")
         if not isinstance(ctx, dict):
-            return True, "auto", {}
+            return True, DEFAULT_PERMISSION_MODE, {}
         sanitized = {
             key: (
                 _sanitize_permission_mode(ctx[key])
@@ -159,7 +163,7 @@ def _extract_classifier_context(safeguards: object) -> tuple[bool, str, dict[str
             if key in ctx and ctx[key] is not None
         }
         return True, _sanitize_permission_mode(ctx.get("permission_mode")), sanitized
-    return False, "auto", {}
+    return False, DEFAULT_PERMISSION_MODE, {}
 
 
 def inspect_safeguard_request(
@@ -250,7 +254,7 @@ def build_safeguard_results(verdicts: list[ToolVerdict]) -> list[dict[str, Any]]
         {
             "type": SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
             "status": {
-                "type": "available",
+                "type": SAFEGUARD_STATUS_AVAILABLE,
                 "tool_uses": {verdict.tool_use_id: verdict.to_dict() for verdict in verdicts},
             },
         }

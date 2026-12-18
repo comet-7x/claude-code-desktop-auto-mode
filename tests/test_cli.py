@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 
 from claude_auto_mode import __version__
 from claude_auto_mode.cli import app
+from claude_auto_mode.config import PROXY_ENV_VARS
 
 runner = CliRunner()
 
@@ -284,7 +285,7 @@ def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
         ],
     )
     # 1. Even with NO proxy env vars set, loopback still receives isolated NO_PROXY env
-    for var in ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "http_proxy", "https_proxy"):
+    for var in PROXY_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     res_clean = runner.invoke(app, ["start", "--config", str(loopback_cfg)])
     assert res_clean.exit_code == 0

@@ -15,6 +15,8 @@ from urllib.parse import ParseResult, urlparse
 import yaml
 
 from claude_auto_mode.constants import (
+    API_V1_PREFIX,
+    BEARER_PREFIX,
     CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS,
     DEFAULT_CLASSIFIER_TIMEOUT_SECONDS,
     DEFAULT_HOST,
@@ -30,6 +32,10 @@ from claude_auto_mode.constants import (
     DEFAULT_TOOL_RESULT_CHAR_LIMIT,
     DEFAULT_TRANSCRIPT_CHAR_BUDGET,
     DEFAULT_TRANSCRIPT_ENTRY_CHAR_LIMIT,
+    EXAMPLE_LITELLM_MASTER_KEYS,
+    EXAMPLE_SIDECAR_MASTER_KEYS,
+    KEY_PREFIX_LITELLM,
+    SECURE_FILE_MODE,
 )
 
 EngineType = Literal["litellm", "sidecar"]
@@ -37,8 +43,50 @@ ClassifierProtocol = Literal["openai", "anthropic"]
 UpstreamSafeguardsMode = Literal["strip", "passthrough"]
 ClassifierFailMode = Literal["unavailable", "flag"]
 
+ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
 _MAX_PORT = 65535
 _MIN_MASK_SHOW_LEN = 16
+_HTTP_DEFAULT_PORT = 80
+_HTTPS_DEFAULT_PORT = 443
+_SOCKS_DEFAULT_PORT = 1080
+
+
+def format_bearer_header(api_key: str) -> str:
+    """Format an Authorization Bearer header value."""
+    return f"{BEARER_PREFIX}{api_key}"
+
+
+def default_port_for_scheme(scheme: str) -> int:
+    """Return the standard default TCP port for an HTTP(S) or SOCKS URL scheme."""
+    lower = scheme.strip().lower()
+    if lower.startswith("socks"):
+        return _SOCKS_DEFAULT_PORT
+    if lower == "https":
+        return _HTTPS_DEFAULT_PORT
+    return _HTTP_DEFAULT_PORT
+
+
+def strip_v1_suffix(url: str) -> str:
+    """Trim whitespace, trailing slashes, and any trailing /v1 path segment."""
+    return url.strip().rstrip("/").removesuffix(API_V1_PREFIX)
+
+
+def ensure_v1_base_url(url: str) -> str:
+    """Normalize a gateway base URL so it ends cleanly with /v1."""
+    return f"{strip_v1_suffix(url)}{API_V1_PREFIX}"
+
+
+def build_v1_endpoint_url(base_url: str, resource_path: str) -> str:
+    """Join a gateway base URL with a /v1/... endpoint path without duplicating /v1."""
+    normalized = base_url.strip().rstrip("/")
+    path = resource_path if resource_path.startswith("/") else f"/{resource_path}"
+    if path.startswith(API_V1_PREFIX):
+        if normalized.endswith(path):
+            return normalized
+        if normalized.endswith(API_V1_PREFIX):
+            return f"{normalized}{path.removeprefix(API_V1_PREFIX)}"
+    return f"{normalized}{path}"
 
 
 def generate_master_key(prefix: str = "sk-local-cam") -> str:
@@ -169,7 +217,7 @@ def validate_http_url(url: str, *, field_name: str) -> list[ValidationIssue]:
             )
         ]
     issues: list[ValidationIssue] = []
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    if parsed.scheme not in ALLOWED_URL_SCHEMES or not parsed.hostname:
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -482,7 +530,7 @@ class LiteLLMConfigSpec:
 
 def build_litellm_config(spec: LiteLLMConfigSpec) -> dict[str, Any]:
     """Build a LiteLLM Proxy configuration dictionary for Claude Desktop Auto Mode."""
-    resolved_master_key = spec.master_key or generate_master_key("sk-local-litellm")
+    resolved_master_key = spec.master_key or generate_master_key(KEY_PREFIX_LITELLM)
     base_url = spec.magpie_openai_base_url.rstrip("/")
 
     model_list: list[dict[str, Any]] = [
@@ -678,7 +726,7 @@ def _validate_litellm_general_settings(
                 ),
             )
         )
-    elif master_key in {"sk-local-litellm-1234", "sk-local-litellm-change-me"}:
+    elif master_key in EXAMPLE_LITELLM_MASTER_KEYS:
         issues.append(
             ValidationIssue(
                 severity="warning",
@@ -872,7 +920,7 @@ def _validate_sidecar_server_guards(cfg: SidecarConfig, issues: list[ValidationI
                 ),
             )
         )
-    elif cfg.master_key.strip() in {"sk-local-sidecar-change-me", "sk-local-sidecar-1234"}:
+    elif cfg.master_key.strip() in EXAMPLE_SIDECAR_MASTER_KEYS:
         issues.append(
             ValidationIssue(
                 severity="warning",
@@ -922,7 +970,7 @@ def load_yaml_file(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def write_yaml_file(path: Path, data: dict[str, Any], *, mode: int = 0o600) -> Path:
+def write_yaml_file(path: Path, data: dict[str, Any], *, mode: int = SECURE_FILE_MODE) -> Path:
     """Write YAML configuration atomically with restrictive file permissions."""
     expanded = path.expanduser()
     expanded.parent.mkdir(parents=True, exist_ok=True)

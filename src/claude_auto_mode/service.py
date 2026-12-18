@@ -27,6 +27,8 @@ from claude_auto_mode.constants import (
     DEFAULT_LOGS_DIR,
     DEFAULT_PROXY_PORT,
     LAUNCH_AGENT_LABEL,
+    MIN_LITELLM_VERSION_STR,
+    RECOMMENDED_LITELLM_VERSION_STR,
 )
 from claude_auto_mode.probe import assess_litellm_runtime
 
@@ -90,7 +92,7 @@ def resolve_engine_command(
         if executable is None:
             raise FileNotFoundError(
                 "Could not find 'litellm' on PATH. Install it with: "
-                'uv tool install "litellm[proxy,extra-proxy]>=1.108.0"'
+                f'uv tool install "litellm[proxy,extra-proxy]>={RECOMMENDED_LITELLM_VERSION_STR}"'
             )
         return [
             executable,
@@ -232,13 +234,15 @@ def _verify_litellm_runtime_for_launch_agent(
     if not rt.status.meets_minimum:
         raise RuntimeError(
             rt.status.error
-            or f"litellm {rt.status.version_text} is below minimum required version 1.107.0."
+            or f"litellm {rt.status.version_text} is below minimum required version "
+            f"{MIN_LITELLM_VERSION_STR}."
         )
     if rt.a2a_ok is False:
         raise RuntimeError(
             f"LiteLLM {rt.status.version_text} failed card_resolver check (missing a2a-sdk "
             "from litellm[extra-proxy]). Run: "
-            'uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"'
+            'uv tool install --force "litellm[proxy,extra-proxy]>='
+            f'{RECOMMENDED_LITELLM_VERSION_STR}"'
         )
     if rt.a2a_ok is None and not allow_unverified_runtime:
         raise RuntimeError(

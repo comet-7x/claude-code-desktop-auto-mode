@@ -36,12 +36,14 @@ from claude_auto_mode.config import (
     detect_config_engine,
     detect_proxy_env_vars,
     engine_config_targets_loopback_only,
+    ensure_v1_base_url,
     generate_master_key,
     has_socks_proxy_env,
     load_yaml_file,
     mask_secret,
     sanitize_url_for_display,
     strip_provider_prefix,
+    strip_v1_suffix,
     validate_engine_config,
     validate_http_url,
     validate_litellm_config,
@@ -56,6 +58,12 @@ from claude_auto_mode.constants import (
     DEFAULT_PROXY_PORT,
     DEFAULT_PROXY_URL,
     DEFAULT_SIDECAR_CONFIG_PATH,
+    HTTP_OK,
+    KEY_PREFIX_LITELLM,
+    KEY_PREFIX_SIDECAR,
+    MIN_LITELLM_VERSION_STR,
+    RECOMMENDED_LITELLM_VERSION_STR,
+    SECURE_FILE_MODE,
 )
 from claude_auto_mode.probe import (
     LiteLLMRuntimeReport,
@@ -77,7 +85,6 @@ from claude_auto_mode.service import (
     uninstall_launch_agent,
 )
 
-_HTTP_OK = 200
 _MAX_DISCOVERED_PREVIEW = 8
 
 app = typer.Typer(
@@ -344,7 +351,7 @@ def _resolve_init_inputs(opts: _InitOptions, discovered: list[str]) -> _Resolved
             else opts.magpie_key
         )
 
-    prefix = "sk-local-litellm" if opts.engine == "litellm" else "sk-local-sidecar"
+    prefix = KEY_PREFIX_LITELLM if opts.engine == "litellm" else KEY_PREFIX_SIDECAR
     resolved_master_key = opts.master_key or generate_master_key(prefix)
     return _ResolvedInitInputs(
         upstream_model=resolved_upstream,
@@ -358,7 +365,7 @@ def _resolve_init_inputs(opts: _InitOptions, discovered: list[str]) -> _Resolved
 def _build_init_payload(
     engine: EngineType, base_no_v1: str, inputs: _ResolvedInitInputs
 ) -> tuple[dict[str, object], list[ValidationIssue]]:
-    openai_base = f"{base_no_v1}/v1"
+    openai_base = ensure_v1_base_url(base_no_v1)
     if engine == "litellm":
         same_model = strip_provider_prefix(inputs.classifier_model) == strip_provider_prefix(
             inputs.upstream_model
@@ -439,7 +446,7 @@ def _run_init(cli_opts: _InitCliOptions) -> None:
         if cli_opts.config_path is not None
         else default_config_path(cli_opts.engine)
     )
-    base_no_v1 = cli_opts.magpie_url.strip().rstrip("/").removesuffix("/v1")
+    base_no_v1 = strip_v1_suffix(cli_opts.magpie_url)
     url_issues = validate_http_url(base_no_v1, field_name="--magpie-url")
     if url_issues:
         for issue in url_issues:
@@ -467,7 +474,9 @@ def _run_init(cli_opts: _InitCliOptions) -> None:
         raise typer.Exit(code=1)
 
     written = write_yaml_file(dest, payload)
-    console.print(f"\n[bold green]Config written:[/bold green] {written} (mode 0600)")
+    console.print(
+        f"\n[bold green]Config written:[/bold green] {written} (mode {SECURE_FILE_MODE:04o})"
+    )
     console.print(f"[bold]Engine:[/bold] {cli_opts.engine}")
     console.print(f"[bold]Local master_key:[/bold] {inputs.master_key}")
     console.print(
@@ -545,7 +554,8 @@ def _preflight_litellm_runtime() -> LiteLLMRuntimeReport:
     if not status.installed:
         err_console.print(
             "[red]litellm not found.[/red] Install with: "
-            r'[cyan]uv tool install "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan] '
+            f'[cyan]uv tool install "litellm\\[proxy,extra-proxy]>='
+            f'{RECOMMENDED_LITELLM_VERSION_STR}"[/cyan] '
             "or use [cyan]--engine sidecar[/cyan]."
         )
         raise typer.Exit(code=1)
@@ -553,11 +563,12 @@ def _preflight_litellm_runtime() -> LiteLLMRuntimeReport:
         detail = (
             status.error
             if status.version_text is None and status.error
-            else f"litellm {status.version_text} is below minimum 1.107.0."
+            else f"litellm {status.version_text} is below minimum {MIN_LITELLM_VERSION_STR}."
         )
         err_console.print(
             f"[red]{detail}[/red] Upgrade with: "
-            r'[cyan]uv tool install --upgrade "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
+            '[cyan]uv tool install --upgrade "litellm\\[proxy,extra-proxy]>='
+            f'{RECOMMENDED_LITELLM_VERSION_STR}"[/cyan]'
         )
         raise typer.Exit(code=1)
     if litellm_rt.a2a_ok is False:
@@ -565,7 +576,8 @@ def _preflight_litellm_runtime() -> LiteLLMRuntimeReport:
             f"[red]LiteLLM {status.version_text} crashed during card_resolver import "
             r"(missing a2a-sdk from litellm\[extra-proxy]).[/red]"
             "\n"
-            r'Fix with: [cyan]uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
+            'Fix with: [cyan]uv tool install --force "litellm\\[proxy,extra-proxy]>='
+            f'{RECOMMENDED_LITELLM_VERSION_STR}"[/cyan]'
             "\nOr run immediately without LiteLLM: [cyan]cam start --engine sidecar[/cyan]"
         )
         raise typer.Exit(code=1)
@@ -596,7 +608,7 @@ def _prepare_litellm_subprocess_env(
                 "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
                 f"({', '.join(proxy_vars)}) and socksio is missing in litellm; if startup fails, "
                 "run: uv tool install --force --with socksio "
-                r'"litellm\[proxy,extra-proxy]>=1.108.0"[/yellow]'
+                f'"litellm\\[proxy,extra-proxy]>={RECOMMENDED_LITELLM_VERSION_STR}"[/yellow]'
             )
         elif litellm_rt.socksio_ok is None:
             console.print(
@@ -731,14 +743,16 @@ def _doctor_litellm_section(
 
     if not info.installed:
         table.add_row(
-            "LiteLLM CLI", "[red]MISSING[/red]", r"Install litellm\[proxy,extra-proxy]>=1.108.0"
+            "LiteLLM CLI",
+            "[red]MISSING[/red]",
+            f"Install litellm\\[proxy,extra-proxy]>={RECOMMENDED_LITELLM_VERSION_STR}",
         )
         return True
     if not info.meets_minimum:
         msg = (
             info.error
             if info.version_text is None and info.error
-            else f"{info.version_text} (< 1.107.0 required)"
+            else f"{info.version_text} (< {MIN_LITELLM_VERSION_STR} required)"
         )
         label = "[red]VERSION ERROR[/red]" if info.version_text is None else "[red]TOO OLD[/red]"
         table.add_row("LiteLLM Version", label, msg)
@@ -748,7 +762,8 @@ def _doctor_litellm_section(
             "LiteLLM Runtime",
             "[red]MISSING EXTRA[/red]",
             f"{info.version_text} missing a2a-sdk (card_resolver TypeError). "
-            r'Fix: uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"',
+            'Fix: uv tool install --force "litellm\\[proxy,extra-proxy]>='
+            f'{RECOMMENDED_LITELLM_VERSION_STR}"',
         )
         return True
     if litellm_rt.a2a_ok is None:
@@ -762,7 +777,7 @@ def _doctor_litellm_section(
         table.add_row(
             "LiteLLM Version",
             "[yellow]WARN[/yellow]",
-            f"{info.version_text} (1.108.0 LTS recommended)",
+            f"{info.version_text} ({RECOMMENDED_LITELLM_VERSION_STR} LTS recommended)",
         )
         return False
     table.add_row(
@@ -855,7 +870,7 @@ def _doctor_proxy_env_section(
                 "[yellow]ACTION NEEDED[/yellow]",
                 f"PROXY_ENVIRONMENT: SOCKS env ({var_names}) active and litellm lacks "
                 "socksio; run: uv tool install --force --with socksio "
-                r'"litellm\[proxy,extra-proxy]>=1.108.0"',
+                f'"litellm\\[proxy,extra-proxy]>={RECOMMENDED_LITELLM_VERSION_STR}"',
             )
             return True
         if litellm_rt.socksio_ok is None:
@@ -894,7 +909,7 @@ def _doctor_endpoints_section(
     magpie_res, proxy_res = asyncio.run(_probe_endpoints())
     failed = False
 
-    if magpie_res.reachable and magpie_res.status_code == _HTTP_OK:
+    if magpie_res.reachable and magpie_res.status_code == HTTP_OK:
         table.add_row(
             "Magpie Upstream",
             "[green]OK[/green]",
@@ -914,7 +929,7 @@ def _doctor_endpoints_section(
             f"{safe_magpie_url} unreachable ({magpie_res.error})",
         )
 
-    if proxy_res.reachable and proxy_res.status_code == _HTTP_OK:
+    if proxy_res.reachable and proxy_res.status_code == HTTP_OK:
         table.add_row(
             "Local Proxy", "[green]OK[/green]", f"{safe_proxy_url} ({len(proxy_res.models)} models)"
         )
