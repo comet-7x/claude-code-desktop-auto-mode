@@ -419,7 +419,7 @@ def start(
     if not status.installed:
         err_console.print(
             "[red]litellm not found.[/red] Install with: "
-            '[cyan]uv tool install "litellm[proxy]>=1.108.0"[/cyan] '
+            r'[cyan]uv tool install "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan] '
             "or use [cyan]--engine sidecar[/cyan]."
         )
         raise typer.Exit(code=1)
@@ -431,16 +431,17 @@ def start(
         )
         err_console.print(
             f"[red]{detail}[/red] Upgrade with: "
-            '[cyan]uv tool install --upgrade "litellm[proxy,extra-proxy]>=1.108.0"[/cyan]'
+            r'[cyan]uv tool install --upgrade "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
         )
         raise typer.Exit(code=1)
 
     if check_litellm_a2a_runtime(status.executable_path) is False:
         err_console.print(
             f"[red]LiteLLM {status.version_text} crashed during card_resolver import "
-            "(missing a2a-sdk from litellm[extra-proxy]).[/red]\n"
-            'Fix with: [cyan]uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"[/cyan]\n'
-            "Or run immediately without LiteLLM: [cyan]cam start --engine sidecar[/cyan]"
+            r"(missing a2a-sdk from litellm\[extra-proxy]).[/red]"
+            "\n"
+            r'Fix with: [cyan]uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
+            "\nOr run immediately without LiteLLM: [cyan]cam start --engine sidecar[/cyan]"
         )
         raise typer.Exit(code=1)
 
@@ -460,7 +461,8 @@ def start(
             console.print(
                 "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
                 f"({', '.join(proxy_vars)}) and socksio is missing in litellm; if startup fails, "
-                'run: uv tool install --force --with socksio "litellm[proxy]>=1.108.0"[/yellow]'
+                "run: uv tool install --force --with socksio "
+                r'"litellm\[proxy,extra-proxy]>=1.108.0"[/yellow]'
             )
 
     console.print(
@@ -543,7 +545,11 @@ def doctor(
     if chosen_engine == "litellm":
         if not litellm_info.installed:
             has_failures = True
-            table.add_row("LiteLLM CLI", "[red]MISSING[/red]", "Install litellm[proxy]>=1.108.0")
+            table.add_row(
+                "LiteLLM CLI",
+                "[red]MISSING[/red]",
+                r"Install litellm\[proxy,extra-proxy]>=1.108.0",
+            )
         elif not litellm_info.meets_minimum:
             has_failures = True
             msg = (
@@ -572,7 +578,7 @@ def doctor(
                     "LiteLLM Runtime",
                     "[red]MISSING EXTRA[/red]",
                     f"{litellm_info.version_text} missing a2a-sdk (card_resolver TypeError). "
-                    'Fix: uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"',
+                    r'Fix: uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"',
                 )
             else:
                 table.add_row(
@@ -654,7 +660,7 @@ def doctor(
                         "[yellow]ACTION NEEDED[/yellow]",
                         f"PROXY_ENVIRONMENT: SOCKS env ({var_names}) active and litellm lacks "
                         "socksio; run: uv tool install --force --with socksio "
-                        '"litellm[proxy]>=1.108.0"',
+                        r'"litellm\[proxy,extra-proxy]>=1.108.0"',
                     )
                 else:
                     table.add_row(
