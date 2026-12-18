@@ -38,7 +38,6 @@ make precommit-run         # uvx pre-commit run --all-files
   - Contracts/boundaries: `ANN401`, `PLR2004`, `FBT`, `ARG`, `BLE`, `TRY`, `DTZ`, `G`, `S110`, `S112`, `S113`, `ASYNC`, `SLF001`, `ERA001`.
   - Thresholds: cyclomatic complexity `10`, nested blocks `4`, arguments `5`, branches `10`, statements `40`.
   - Preview policy: `[tool.ruff.lint]` sets `preview = true` and `explicit-preview-rules = true` so only explicitly selected preview rules (`PLR1702`) run in the linter without switching `[tool.ruff]` / formatter preview behavior. Avoid `--no-preview` on `ruff format`, which emits stale selection warnings for `PLR1702`.
-  - Grandfathered hotspots: a small set of existing modules has narrow per-file ignores recorded in `pyproject.toml`. New code in those files is still checked; remove each ignore only after refactoring the named hotspot.
   - Tests have focused per-file ignores for magic numbers, boolean fixtures, white-box access, unused fixture parameters, and asserts; do not widen them to hide production issues.
 - **Static analysis boundary:** Ruff and Pyright catch syntax-shape, type-boundary, and known-runtime-risk issues only; they are not semantic reviewers. The following remain manual/AI review responsibilities:
   - Business semantics: whether a fallback, cache, retry, or fail-open/fail-closed path is correct for this product.
