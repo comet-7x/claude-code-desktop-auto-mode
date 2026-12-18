@@ -12,7 +12,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 
@@ -20,6 +19,10 @@ from claude_auto_mode.config import (
     PROXY_ENV_VARS,
     build_clean_subprocess_env,
     is_loopback_url,
+    safe_parse_url,
+    safe_url_port,
+    sanitize_url_for_display,
+    validate_http_url,
 )
 from claude_auto_mode.constants import (
     CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS,
@@ -206,6 +209,27 @@ def check_litellm_a2a_runtime(executable_path: str | None) -> bool | None:
     return _run_litellm_python_probe(executable_path, script)
 
 
+@dataclass(frozen=True, slots=True)
+class LiteLLMRuntimeReport:
+    """Unified LiteLLM installation, version, A2A runtime, and socksio assessment."""
+
+    status: LiteLLMStatus
+    a2a_ok: bool | None
+    socksio_ok: bool | None
+
+
+def assess_litellm_runtime(executable: str = "litellm") -> LiteLLMRuntimeReport:
+    """Run unified LiteLLM installation, version, A2A, and socksio diagnostics."""
+    status = check_litellm_installation(executable)
+    if not status.installed:
+        return LiteLLMRuntimeReport(status=status, a2a_ok=None, socksio_ok=None)
+    return LiteLLMRuntimeReport(
+        status=status,
+        a2a_ok=check_litellm_a2a_runtime(status.executable_path),
+        socksio_ok=check_litellm_socksio_support(status.executable_path),
+    )
+
+
 def check_configured_proxy_reachability(
     environ: Mapping[str, str] | None = None,
     *,
@@ -219,18 +243,14 @@ def check_configured_proxy_reachability(
         raw_val = env.get(name, "").strip()
         if not raw_val:
             continue
-        parsed = urlparse(raw_val if "://" in raw_val else f"http://{raw_val}")
-        host = parsed.hostname
+        parsed = safe_parse_url(raw_val if "://" in raw_val else f"http://{raw_val}")
+        host = parsed.hostname if parsed is not None else None
         if not host:
             unreachable.append(name)
             continue
-        try:
-            port = parsed.port
-        except ValueError:
-            unreachable.append(name)
-            continue
+        port = safe_url_port(parsed)
         if port is None:
-            scheme = parsed.scheme.lower()
+            scheme = parsed.scheme.lower() if parsed is not None else "http"
             if scheme.startswith("socks"):
                 port = 1080
             elif scheme == "https":
@@ -245,6 +265,36 @@ def check_configured_proxy_reachability(
     return reachable, unreachable
 
 
+def _resolve_gateway_endpoint(
+    base_url: str,
+    leaf: str,
+) -> tuple[str | None, str, str | None]:
+    """Validate base_url and return (endpoint_or_None, sanitized_display_url, error_or_None)."""
+    cleaned = base_url.strip()
+    url_issues = validate_http_url(cleaned, field_name="gateway URL")
+    if url_issues:
+        return None, sanitize_url_for_display(cleaned), url_issues[0].message
+    normalized = cleaned.rstrip("/")
+    v1_leaf = f"/v1/{leaf}"
+    if normalized.endswith(v1_leaf):
+        endpoint = normalized
+    elif normalized.endswith("/v1"):
+        endpoint = f"{normalized}/{leaf}"
+    else:
+        endpoint = f"{normalized}{v1_leaf}"
+    parsed_ep = safe_parse_url(endpoint)
+    safe_origin = sanitize_url_for_display(endpoint)
+    safe_display = f"{safe_origin}{parsed_ep.path}" if parsed_ep is not None else safe_origin
+    return endpoint, safe_display, None
+
+
+def _format_request_error(exc: Exception, safe_display: str, raw_url: str) -> str:
+    parsed = safe_parse_url(raw_url)
+    if parsed is not None and (parsed.username or parsed.password):
+        return f"{type(exc).__name__} requesting {safe_display}"
+    return str(exc)
+
+
 async def discover_gateway_models(
     base_url: str,
     *,
@@ -253,12 +303,14 @@ async def discover_gateway_models(
     timeout_seconds: float = 5.0,
 ) -> ModelDiscoveryResult:
     """Fetch available model IDs from GET {base_url}/v1/models."""
-    normalized = base_url.rstrip("/")
-    endpoint = (
-        normalized
-        if normalized.endswith("/v1/models")
-        else (f"{normalized}/models" if normalized.endswith("/v1") else f"{normalized}/v1/models")
-    )
+    endpoint, safe_display, url_err = _resolve_gateway_endpoint(base_url, "models")
+    if endpoint is None:
+        return ModelDiscoveryResult(
+            reachable=False,
+            url=safe_display,
+            error=url_err or "Invalid HTTP URL.",
+        )
+
     headers: dict[str, str] = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -270,15 +322,15 @@ async def discover_gateway_models(
         if active_client is None:
             active_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout_seconds),
-                trust_env=not is_loopback_url(normalized),
+                trust_env=not is_loopback_url(endpoint),
             )
         resp = await active_client.get(endpoint, headers=headers)
         if resp.status_code != 200:
             return ModelDiscoveryResult(
                 reachable=True,
-                url=endpoint,
+                url=safe_display,
                 status_code=resp.status_code,
-                error=f"HTTP {resp.status_code} from {endpoint}",
+                error=f"HTTP {resp.status_code} from {safe_display}",
             )
         payload = resp.json()
         models: list[str] = []
@@ -289,15 +341,15 @@ async def discover_gateway_models(
                     models.append(entry["id"])
         return ModelDiscoveryResult(
             reachable=True,
-            url=endpoint,
+            url=safe_display,
             models=sorted(set(models)),
             status_code=resp.status_code,
         )
     except (httpx.RequestError, ValueError, ImportError) as exc:
         return ModelDiscoveryResult(
             reachable=False,
-            url=endpoint,
-            error=str(exc),
+            url=safe_display,
+            error=_format_request_error(exc, safe_display, endpoint),
         )
     finally:
         if owns_client and active_client is not None:
@@ -486,14 +538,16 @@ async def verify_safeguard_roundtrip(
     timeout_seconds: float = 45.0,
 ) -> SafeguardProbeResult:
     """Send a synthetic Auto Mode /v1/messages call and validate safeguard_results."""
-    normalized = proxy_base_url.rstrip("/")
-    endpoint = (
-        normalized
-        if normalized.endswith("/v1/messages")
-        else (
-            f"{normalized}/messages" if normalized.endswith("/v1") else f"{normalized}/v1/messages"
+    endpoint, safe_display, url_err = _resolve_gateway_endpoint(proxy_base_url, "messages")
+    if endpoint is None:
+        return SafeguardProbeResult(
+            ok=False,
+            stream=stream,
+            elapsed_seconds=0.0,
+            status_code=None,
+            error=url_err or "Invalid HTTP URL.",
         )
-    )
+
     headers = {
         "Content-Type": "application/json",
         "anthropic-version": "2023-06-01",
@@ -512,7 +566,7 @@ async def verify_safeguard_roundtrip(
         if active_client is None:
             active_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout_seconds),
-                trust_env=not is_loopback_url(normalized),
+                trust_env=not is_loopback_url(endpoint),
             )
         if not stream:
             resp = await active_client.post(endpoint, headers=headers, json=payload)
@@ -593,7 +647,7 @@ async def verify_safeguard_roundtrip(
             stream=stream,
             elapsed_seconds=elapsed,
             status_code=None,
-            error=str(exc),
+            error=_format_request_error(exc, safe_display, endpoint),
         )
     finally:
         if owns_client and active_client is not None:

@@ -12,6 +12,7 @@ import pytest
 
 from claude_auto_mode.config import SidecarConfig
 from claude_auto_mode.probe import (
+    assess_litellm_runtime,
     check_configured_proxy_reachability,
     check_litellm_a2a_runtime,
     check_litellm_installation,
@@ -312,3 +313,43 @@ async def test_verify_probe_hard_fails_when_no_tool_use_or_unavailable_verdict()
         )
     assert res_unavail.ok is False
     assert "t1:type='unavailable'" in (res_unavail.error or "")
+
+
+@pytest.mark.asyncio
+async def test_probe_handles_malformed_urls_and_non_shebang_litellm_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disc = await discover_gateway_models("http://[::1")
+    assert disc.reachable is False
+    assert disc.url == "<invalid-url>"
+    assert disc.error is not None
+
+    disc_cred = await discover_gateway_models("https://user:topsecret@127.0.0.1:59997")
+    assert disc_cred.reachable is False
+    assert "topsecret" not in disc_cred.url
+    assert "topsecret" not in (disc_cred.error or "")
+
+    probe_bad = await verify_safeguard_roundtrip(
+        proxy_base_url="ftp://127.0.0.1:4000", model="gpt-5"
+    )
+    assert probe_bad.ok is False
+    assert probe_bad.error is not None
+
+    reachable, unreachable = check_configured_proxy_reachability({"ALL_PROXY": "http://[::1"})
+    assert reachable == []
+    assert unreachable == ["ALL_PROXY"]
+
+    binary_exe = tmp_path / "litellm"
+    binary_exe.write_bytes(b"\xcf\xfa\xed\xfe\x00\x00\x00binary")
+    monkeypatch.setattr("claude_auto_mode.probe.shutil.which", lambda _: str(binary_exe))
+
+    def fake_version(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="LiteLLM: Current Version = 1.114.0\n", stderr=""
+        )
+
+    monkeypatch.setattr("claude_auto_mode.probe.subprocess.run", fake_version)
+    report = assess_litellm_runtime()
+    assert report.status.installed is True
+    assert report.a2a_ok is None
+    assert report.socksio_ok is None

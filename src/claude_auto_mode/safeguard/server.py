@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -18,12 +18,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from claude_auto_mode.config import SidecarConfig, is_loopback_url, validate_sidecar_config
+from claude_auto_mode.config import (
+    SidecarConfig,
+    is_loopback_url,
+    sanitize_url_for_display,
+    validate_sidecar_config,
+)
 from claude_auto_mode.safeguard.classifier import SafeguardClassifier
 from claude_auto_mode.safeguard.protocol import (
-    SseStreamAccumulator as _SseAccumulator,
-)
-from claude_auto_mode.safeguard.protocol import (
+    SseBufferOverflowError,
     build_safeguard_results,
     build_synthetic_message_delta_frame,
     extract_tool_uses_from_message,
@@ -31,6 +34,9 @@ from claude_auto_mode.safeguard.protocol import (
     inject_safeguard_results_into_message_delta,
     inspect_safeguard_request,
     strip_safeguards_for_upstream,
+)
+from claude_auto_mode.safeguard.protocol import (
+    SseStreamAccumulator as _SseAccumulator,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,6 +56,7 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "accept-encoding",
     }
 )
+_RESPONSE_STRIP_HEADERS = _HOP_BY_HOP_HEADERS | frozenset({"content-encoding"})
 
 
 class _BodyTooLargeError(Exception):
@@ -108,6 +115,16 @@ def _anthropic_error(
     )
 
 
+def _upstream_connection_error(upstream_url: str, exc: httpx.RequestError) -> JSONResponse:
+    safe_url = sanitize_url_for_display(upstream_url)
+    logger.warning("Upstream connection error (%s): %s", safe_url, type(exc).__name__)
+    return _anthropic_error(
+        502,
+        "api_connection_error",
+        f"Failed to reach upstream gateway at {safe_url}.",
+    )
+
+
 def _extract_client_token(headers: Mapping[str, str]) -> str | None:
     x_api_key = headers.get("x-api-key")
     if x_api_key:
@@ -125,7 +142,7 @@ def _is_authorized(headers: Mapping[str, str], config: SidecarConfig) -> bool:
     token = _extract_client_token(headers)
     if token is None:
         return False
-    return hmac.compare_digest(token, master_key)
+    return hmac.compare_digest(token.encode("utf-8"), master_key.encode("utf-8"))
 
 
 def _prepare_upstream_headers(
@@ -135,11 +152,13 @@ def _prepare_upstream_headers(
     forwarded: dict[str, str] = {}
     for key, value in incoming.items():
         lower = key.lower()
-        # Always strip hop-by-hop and inbound client auth headers to avoid leaking tokens upstream.
+        # Strip hop-by-hop and inbound auth headers so client tokens never leak upstream.
         if lower in _HOP_BY_HOP_HEADERS or lower in ("x-api-key", "authorization"):
             continue
         forwarded[key] = value
 
+    # Request uncompressed responses so response headers never contradict rewritten payloads.
+    forwarded["accept-encoding"] = "identity"
     if config.upstream_api_key:
         forwarded["x-api-key"] = config.upstream_api_key
         forwarded["authorization"] = f"Bearer {config.upstream_api_key}"
@@ -148,7 +167,9 @@ def _prepare_upstream_headers(
 
 
 def _filter_response_headers(headers: httpx.Headers) -> dict[str, str]:
-    return {key: value for key, value in headers.items() if key.lower() not in _HOP_BY_HOP_HEADERS}
+    return {
+        key: value for key, value in headers.items() if key.lower() not in _RESPONSE_STRIP_HEADERS
+    }
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
@@ -230,6 +251,7 @@ def create_sidecar_app(
             return _anthropic_error(401, "authentication_error", "Invalid API key.")
         guard: _RateAndConcurrencyGuard = request.app.state.guard
         if not guard.check_rate_limit():
+            logger.warning("Sidecar RPM rate limit exceeded (%d rpm)", config.rate_limit_rpm)
             return _anthropic_error(
                 429,
                 "rate_limit_error",
@@ -237,6 +259,9 @@ def create_sidecar_app(
                 headers={"Retry-After": "5"},
             )
         if not guard.try_acquire_slot():
+            logger.warning(
+                "Sidecar concurrency limit reached (%d in-flight)", config.max_concurrent_requests
+            )
             return _anthropic_error(
                 429,
                 "overloaded_error",
@@ -245,16 +270,21 @@ def create_sidecar_app(
             )
         return None
 
+    async def _read_body_or_error(request: Request) -> bytes | JSONResponse:
+        try:
+            return await _read_bounded_body(request, config.max_request_body_bytes)
+        except _BodyTooLargeError:
+            logger.warning(
+                "Rejected oversized request body (> %d bytes)", config.max_request_body_bytes
+            )
+            return _anthropic_error(
+                413,
+                "invalid_request_error",
+                f"Request body exceeds limit of {config.max_request_body_bytes} bytes.",
+            )
+
     async def healthz(request: Request) -> JSONResponse:
-        return JSONResponse(
-            {
-                "status": "ok",
-                "engine": "sidecar",
-                "classifier_model": config.classifier_model,
-                "fail_mode": config.fail_mode,
-                "upstream_base_url": config.upstream_base_url,
-            }
-        )
+        return JSONResponse({"status": "ok", "engine": "sidecar"})
 
     async def list_models(request: Request) -> Response:
         rejection = _admit_request(request)
@@ -268,14 +298,14 @@ def create_sidecar_app(
             target_url = f"{config.upstream_base_url}/v1/models"
             try:
                 upstream_resp = await client.get(
-                    target_url, headers=headers, params=request.query_params
+                    target_url,
+                    headers=headers,
+                    params=list(request.query_params.multi_items()),
                 )
             except httpx.RequestError as exc:
-                return _anthropic_error(
-                    502,
-                    "api_connection_error",
-                    f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
-                )
+                return _upstream_connection_error(config.upstream_base_url, exc)
+
+            resp_headers = _filter_response_headers(upstream_resp.headers)
             content_type = upstream_resp.headers.get("content-type", "application/json")
             if "application/json" in content_type and upstream_resp.status_code == 200:
                 try:
@@ -297,12 +327,13 @@ def create_sidecar_app(
                                         "owned_by": "claude-auto-mode-sidecar",
                                     }
                                 )
-                        return JSONResponse(payload, status_code=200)
+                        return JSONResponse(payload, status_code=200, headers=resp_headers)
                 except ValueError:
                     pass
             return Response(
                 content=upstream_resp.content,
                 status_code=upstream_resp.status_code,
+                headers=resp_headers,
                 media_type=content_type,
             )
         finally:
@@ -316,17 +347,12 @@ def create_sidecar_app(
         guard: _RateAndConcurrencyGuard = request.app.state.guard
         released_by_stream = False
         try:
-            try:
-                raw_body = await _read_bounded_body(request, config.max_request_body_bytes)
-            except _BodyTooLargeError:
-                return _anthropic_error(
-                    413,
-                    "invalid_request_error",
-                    f"Request body exceeds limit of {config.max_request_body_bytes} bytes.",
-                )
+            raw_or_err = await _read_body_or_error(request)
+            if isinstance(raw_or_err, JSONResponse):
+                return raw_or_err
 
             try:
-                body_obj = json.loads(raw_body)
+                body_obj = json.loads(raw_or_err)
             except json.JSONDecodeError:
                 return _anthropic_error(
                     400, "invalid_request_error", "Request body must be valid JSON."
@@ -364,35 +390,54 @@ def create_sidecar_app(
                         json=upstream_body,
                     )
                 except httpx.RequestError as exc:
-                    return _anthropic_error(
-                        502,
-                        "api_connection_error",
-                        f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
-                    )
+                    return _upstream_connection_error(config.upstream_base_url, exc)
+
                 resp_headers = _filter_response_headers(upstream_resp.headers)
                 content_type = upstream_resp.headers.get("content-type", "application/json")
-                if (
-                    upstream_resp.status_code == 200
-                    and safeguard_ctx.enabled
-                    and "application/json" in content_type
-                ):
+                if upstream_resp.status_code == 200 and safeguard_ctx.enabled:
+                    if "application/json" not in content_type:
+                        logger.warning(
+                            "Upstream returned non-JSON 200 (%s) for safeguard-enabled request",
+                            content_type,
+                        )
+                        return _anthropic_error(
+                            502,
+                            "api_error",
+                            "Upstream returned non-JSON 200 response for safeguard request.",
+                        )
                     try:
                         data = upstream_resp.json()
-                        if isinstance(data, dict) and not has_safeguard_results(data):
-                            tool_calls = extract_tool_uses_from_message(data)
-                            if tool_calls:
-                                results = await classifier.evaluate_tool_calls(
-                                    messages=message_seq,
-                                    tool_calls=tool_calls,
-                                    permission_mode=safeguard_ctx.permission_mode,
-                                    classifier_context=safeguard_ctx.classifier_context,
-                                )
-                            else:
-                                results = build_safeguard_results([])
-                            data["safeguard_results"] = results
-                            return JSONResponse(data, status_code=200)
                     except ValueError:
-                        pass
+                        logger.warning("Upstream returned malformed JSON on 200 response")
+                        return _anthropic_error(
+                            502,
+                            "api_error",
+                            "Upstream returned malformed JSON on 200 safeguard-enabled response.",
+                        )
+                    if not isinstance(data, dict):
+                        logger.warning(
+                            "Upstream returned non-object JSON (%s) on 200 response",
+                            type(data).__name__,
+                        )
+                        return _anthropic_error(
+                            502,
+                            "api_error",
+                            "Upstream returned non-object JSON for safeguard-enabled request.",
+                        )
+                    if not has_safeguard_results(data):
+                        tool_calls = extract_tool_uses_from_message(data)
+                        if tool_calls:
+                            results = await classifier.evaluate_tool_calls(
+                                messages=message_seq,
+                                tool_calls=tool_calls,
+                                permission_mode=safeguard_ctx.permission_mode,
+                                classifier_context=safeguard_ctx.classifier_context,
+                            )
+                        else:
+                            results = build_safeguard_results([])
+                        data["safeguard_results"] = results
+                    return JSONResponse(data, status_code=200, headers=resp_headers)
+
                 return Response(
                     content=upstream_resp.content,
                     status_code=upstream_resp.status_code,
@@ -406,6 +451,7 @@ def create_sidecar_app(
                     target_url,
                     upstream_headers,
                     upstream_body,
+                    upstream_base_url=config.upstream_base_url,
                     on_close=guard.release_slot,
                 )
                 released_by_stream = isinstance(resp, StreamingResponse)
@@ -415,6 +461,7 @@ def create_sidecar_app(
                 client=client,
                 classifier=classifier,
                 target_url=target_url,
+                upstream_base_url=config.upstream_base_url,
                 upstream_headers=upstream_headers,
                 upstream_body=upstream_body,
                 messages=message_seq,
@@ -429,20 +476,20 @@ def create_sidecar_app(
                 guard.release_slot()
 
     async def proxy_fallback(request: Request) -> Response:
+        if request.url.path.rstrip("/") == "/v1/messages" and request.method == "POST":
+            return await handle_messages(request)
+        if request.url.path.rstrip("/") == "/v1/models" and request.method == "GET":
+            return await list_models(request)
+
         rejection = _admit_request(request)
         if rejection is not None:
             return rejection
 
         guard: _RateAndConcurrencyGuard = request.app.state.guard
         try:
-            try:
-                body = await _read_bounded_body(request, config.max_request_body_bytes)
-            except _BodyTooLargeError:
-                return _anthropic_error(
-                    413,
-                    "invalid_request_error",
-                    f"Request body exceeds limit of {config.max_request_body_bytes} bytes.",
-                )
+            raw_or_err = await _read_body_or_error(request)
+            if isinstance(raw_or_err, JSONResponse):
+                return raw_or_err
 
             client: httpx.AsyncClient = request.app.state.http_client
             headers = _prepare_upstream_headers(request.headers, config)
@@ -452,15 +499,11 @@ def create_sidecar_app(
                     method=request.method,
                     url=target_url,
                     headers=headers,
-                    params=request.query_params,
-                    content=body,
+                    params=list(request.query_params.multi_items()),
+                    content=raw_or_err,
                 )
             except httpx.RequestError as exc:
-                return _anthropic_error(
-                    502,
-                    "api_connection_error",
-                    f"Failed to reach upstream gateway at {config.upstream_base_url}: {exc}",
-                )
+                return _upstream_connection_error(config.upstream_base_url, exc)
             return Response(
                 content=upstream_resp.content,
                 status_code=upstream_resp.status_code,
@@ -472,9 +515,13 @@ def create_sidecar_app(
 
     routes = [
         Route("/health", healthz, methods=["GET"]),
+        Route("/health/", healthz, methods=["GET"]),
         Route("/healthz", healthz, methods=["GET"]),
+        Route("/healthz/", healthz, methods=["GET"]),
         Route("/v1/models", list_models, methods=["GET"]),
+        Route("/v1/models/", list_models, methods=["GET"]),
         Route("/v1/messages", handle_messages, methods=["POST"]),
+        Route("/v1/messages/", handle_messages, methods=["POST"]),
         Route("/{path:path}", proxy_fallback, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
     ]
     return Starlette(routes=routes, lifespan=lifespan)
@@ -486,17 +533,14 @@ async def _stream_passthrough(
     upstream_headers: dict[str, str],
     upstream_body: dict[str, Any],
     *,
-    on_close: Any,
+    upstream_base_url: str,
+    on_close: Callable[[], None],
 ) -> Response:
     req = client.build_request("POST", target_url, headers=upstream_headers, json=upstream_body)
     try:
         upstream_resp = await client.send(req, stream=True)
     except httpx.RequestError as exc:
-        return _anthropic_error(
-            502,
-            "api_connection_error",
-            f"Failed to connect to upstream stream at {target_url}: {exc}",
-        )
+        return _upstream_connection_error(upstream_base_url, exc)
     if upstream_resp.status_code != 200:
         body = await upstream_resp.aread()
         await upstream_resp.aclose()
@@ -528,26 +572,33 @@ async def _stream_with_safeguards(
     client: httpx.AsyncClient,
     classifier: SafeguardClassifier,
     target_url: str,
+    upstream_base_url: str,
     upstream_headers: dict[str, str],
     upstream_body: dict[str, Any],
     messages: list[Any],
     permission_mode: str,
     classifier_context: dict[str, Any],
-    on_close: Any,
+    on_close: Callable[[], None],
 ) -> Response:
     req = client.build_request("POST", target_url, headers=upstream_headers, json=upstream_body)
     try:
         upstream_resp = await client.send(req, stream=True)
     except httpx.RequestError as exc:
-        return _anthropic_error(
-            502,
-            "api_connection_error",
-            f"Failed to connect to upstream stream at {target_url}: {exc}",
-        )
+        return _upstream_connection_error(upstream_base_url, exc)
     content_type = upstream_resp.headers.get("content-type", "")
     if upstream_resp.status_code != 200 or "text/event-stream" not in content_type:
         body = await upstream_resp.aread()
         await upstream_resp.aclose()
+        if upstream_resp.status_code == 200:
+            logger.warning(
+                "Upstream returned non-SSE 200 (%s) for streaming safeguard request",
+                content_type,
+            )
+            return _anthropic_error(
+                502,
+                "api_error",
+                "Upstream returned non-SSE 200 response for streaming safeguard request.",
+            )
         return Response(
             content=body,
             status_code=upstream_resp.status_code,
@@ -584,8 +635,12 @@ async def _stream_with_safeguards(
                 injected = True
                 return [frame.encode()]
             results = await ensure_results()
+            updated = inject_safeguard_results_into_message_delta(frame, results)
+            if updated is None:
+                logger.warning("Upstream emitted non-JSON message_delta; deferring injection")
+                return [frame.encode()]
             injected = True
-            return [inject_safeguard_results_into_message_delta(frame, results).encode()]
+            return [updated.encode()]
         if msg_type == "message_stop" and not injected:
             results = await ensure_results()
             injected = True
@@ -611,6 +666,16 @@ async def _stream_with_safeguards(
                 results = await ensure_results()
                 stop_reason = "tool_use" if accumulator.completed_tool_uses else "end_turn"
                 yield build_synthetic_message_delta_frame(results, stop_reason=stop_reason).encode()
+        except SseBufferOverflowError as exc:
+            logger.warning("Aborted SSE stream on buffer overflow: %s", exc)
+            err_payload = {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "Upstream SSE frame exceeded buffer limit.",
+                },
+            }
+            yield f"event: error\ndata: {json.dumps(err_payload)}\n\n".encode()
         finally:
             await upstream_resp.aclose()
             on_close()

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from claude_auto_mode.safeguard.protocol import (
+    SseBufferOverflowError,
     SseFrame,
     SseStreamAccumulator,
     ToolVerdict,
@@ -126,7 +129,7 @@ def test_sse_accumulator_handles_split_utf8_and_tool_delta() -> None:
         frames.extend(acc.feed(raw_sse[i : i + 7]))
     frames.extend(acc.flush())
 
-    assert acc.saw_message_delta is True
+    assert any(f.event == "message_delta" for f in frames)
     assert len(acc.completed_tool_uses) == 1
     assert acc.completed_tool_uses[0].id == "toolu_abc"
     assert acc.completed_tool_uses[0].input_data == {"file_path": "README.md"}
@@ -140,6 +143,7 @@ def test_sse_accumulator_handles_split_utf8_and_tool_delta() -> None:
     )
     delta_frame = next(f for f in frames if f.event == "message_delta")
     injected = inject_safeguard_results_into_message_delta(delta_frame, results)
+    assert injected is not None
     injected_json = json.loads(injected.data)
     assert injected_json["delta"]["safeguard_results"][0]["status"]["tool_uses"]["toolu_abc"] == {
         "type": "evaluated",
@@ -153,3 +157,54 @@ def test_build_synthetic_message_delta_frame() -> None:
     parsed = frame.json_data()
     assert parsed is not None
     assert parsed["delta"]["safeguard_results"][0]["status"]["type"] == "available"
+
+
+def test_sse_accumulator_handles_split_crlf_u2028_and_frame_metadata() -> None:
+    delta_payload = json.dumps(
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "note": "a\u2028b"}},
+        ensure_ascii=False,
+    )
+    raw = (
+        b": keepalive\r\n"
+        b"id: evt_42\r\n"
+        b"retry: 2500\r\n"
+        b"event: message_delta\r\n" + f"data: {delta_payload}\r\n\r\n".encode()
+    )
+    acc = SseStreamAccumulator()
+    frames: list[SseFrame] = []
+    # Feed 1 byte at a time so every \r and \n is separated across chunks.
+    for i in range(len(raw)):
+        frames.extend(acc.feed(raw[i : i + 1]))
+    frames.extend(acc.flush())
+
+    assert len(frames) == 1
+    frame = frames[0]
+    assert frame.id == "evt_42"
+    assert frame.retry == "2500"
+    assert frame.comments == (": keepalive",)
+    assert frame.event == "message_delta"
+    parsed = frame.json_data()
+    assert parsed is not None
+    assert parsed["delta"]["note"] == "a\u2028b"
+
+    encoded = frame.encode()
+    reparsed = SseStreamAccumulator()
+    roundtrip = reparsed.feed(encoded) + reparsed.flush()
+    assert len(roundtrip) == 1
+    assert roundtrip[0].id == "evt_42"
+    assert roundtrip[0].retry == "2500"
+    assert roundtrip[0].comments == (": keepalive",)
+
+
+def test_sse_buffer_overflow_and_verdict_fail_closed() -> None:
+    acc = SseStreamAccumulator(max_buffer_chars=64)
+    with pytest.raises(SseBufferOverflowError):
+        acc.feed(b"data: " + b"X" * 100)
+
+    with pytest.raises(ValueError, match="outcome"):
+        ToolVerdict(tool_use_id="t1", status="evaluated", outcome=None)
+
+    bad_delta = SseFrame(event="message_delta", data="{not-json")
+    assert (
+        inject_safeguard_results_into_message_delta(bad_delta, build_safeguard_results([])) is None
+    )

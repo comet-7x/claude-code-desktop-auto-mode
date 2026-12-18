@@ -79,13 +79,37 @@ def test_cli_init_and_validate_both_engines(tmp_path: Path) -> None:
 
 def test_cli_service_print_plist(tmp_path: Path) -> None:
     cfg = tmp_path / "sidecar.yaml"
-    res = runner.invoke(
+    missing_res = runner.invoke(
         app,
         ["service", "print-plist", "--engine", "sidecar", "--config", str(cfg)],
+    )
+    assert missing_res.exit_code != 0
+
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "sidecar",
+            "--yes",
+            "--magpie-url",
+            "http://127.0.0.1:59999",
+            "--magpie-key",
+            "test-magpie",
+            "--upstream-model",
+            "gpt-5",
+            "--config",
+            str(cfg),
+        ],
+    )
+    res = runner.invoke(
+        app,
+        ["service", "print-plist", "--config", str(cfg)],
     )
     assert res.exit_code == 0
     parsed = plistlib.loads(res.stdout.encode("utf-8"))
     assert parsed["Label"] == "io.github.claude-auto-mode.proxy"
+    assert "serve-sidecar" in parsed["ProgramArguments"]
 
 
 def test_cli_serve_sidecar_rejects_invalid_config(tmp_path: Path) -> None:
@@ -217,11 +241,10 @@ def test_cli_doctor_reports_proxy_env_names_without_leaking_values(
 def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from claude_auto_mode.probe import LiteLLMStatus
+    from claude_auto_mode.probe import LiteLLMRuntimeReport, LiteLLMStatus
 
-    monkeypatch.setattr(
-        "claude_auto_mode.cli.check_litellm_installation",
-        lambda: LiteLLMStatus(
+    ready_rt = LiteLLMRuntimeReport(
+        status=LiteLLMStatus(
             installed=True,
             executable_path="/usr/local/bin/litellm",
             version_text="1.114.0",
@@ -229,13 +252,10 @@ def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
             meets_minimum=True,
             meets_recommended=True,
         ),
+        a2a_ok=True,
+        socksio_ok=True,
     )
-    monkeypatch.setattr(
-        "claude_auto_mode.cli.resolve_engine_command",
-        lambda **_: ["/usr/local/bin/litellm", "--config", "cfg.yaml"],
-    )
-    monkeypatch.setattr("claude_auto_mode.cli.check_litellm_a2a_runtime", lambda _: True)
-    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+    monkeypatch.setattr("claude_auto_mode.cli.assess_litellm_runtime", lambda: ready_rt)
 
     captured_envs: list[dict[str, str] | None] = []
 
@@ -263,12 +283,20 @@ def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
             str(loopback_cfg),
         ],
     )
-    res_loopback = runner.invoke(
-        app, ["start", "--engine", "litellm", "--config", str(loopback_cfg)]
-    )
-    assert res_loopback.exit_code == 0
+    # 1. Even with NO proxy env vars set, loopback still receives isolated NO_PROXY env
+    for var in ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    res_clean = runner.invoke(app, ["start", "--config", str(loopback_cfg)])
+    assert res_clean.exit_code == 0
     assert captured_envs[0] is not None
-    assert "ALL_PROXY" not in captured_envs[0]
+    assert captured_envs[0]["NO_PROXY"] == "127.0.0.1,localhost,::1"
+
+    # 2. With SOCKS proxy env set, loopback strips ALL_PROXY
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+    res_loopback = runner.invoke(app, ["start", "--config", str(loopback_cfg)])
+    assert res_loopback.exit_code == 0
+    assert captured_envs[1] is not None
+    assert "ALL_PROXY" not in captured_envs[1]
 
     remote_cfg = tmp_path / "remote-litellm.yaml"
     runner.invoke(
@@ -288,19 +316,18 @@ def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
             str(remote_cfg),
         ],
     )
-    res_remote = runner.invoke(app, ["start", "--engine", "litellm", "--config", str(remote_cfg)])
+    res_remote = runner.invoke(app, ["start", "--config", str(remote_cfg)])
     assert res_remote.exit_code == 0
-    assert captured_envs[1] is None
+    assert captured_envs[2] is None
 
 
 def test_cli_start_litellm_fails_fast_on_missing_a2a_extra(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from claude_auto_mode.probe import LiteLLMStatus
+    from claude_auto_mode.probe import LiteLLMRuntimeReport, LiteLLMStatus
 
-    monkeypatch.setattr(
-        "claude_auto_mode.cli.check_litellm_installation",
-        lambda: LiteLLMStatus(
+    broken_rt = LiteLLMRuntimeReport(
+        status=LiteLLMStatus(
             installed=True,
             executable_path="/usr/local/bin/litellm",
             version_text="1.114.0",
@@ -308,8 +335,10 @@ def test_cli_start_litellm_fails_fast_on_missing_a2a_extra(
             meets_minimum=True,
             meets_recommended=True,
         ),
+        a2a_ok=False,
+        socksio_ok=True,
     )
-    monkeypatch.setattr("claude_auto_mode.cli.check_litellm_a2a_runtime", lambda _: False)
+    monkeypatch.setattr("claude_auto_mode.cli.assess_litellm_runtime", lambda: broken_rt)
 
     cfg = tmp_path / "litellm.yaml"
     runner.invoke(
@@ -332,3 +361,105 @@ def test_cli_start_litellm_fails_fast_on_missing_a2a_extra(
     res = runner.invoke(app, ["start", "--engine", "litellm", "--config", str(cfg)])
     assert res.exit_code != 0
     assert "extra-proxy" in res.output
+
+
+def test_cli_config_autodetect_mismatch_and_contract_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_auto_mode.probe import LiteLLMRuntimeReport, LiteLLMStatus
+
+    sidecar_cfg = tmp_path / "sidecar.yaml"
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "sidecar",
+            "--yes",
+            "--magpie-url",
+            "http://127.0.0.1:59999",
+            "--magpie-key",
+            "k",
+            "--upstream-model",
+            "gpt-5",
+            "--config",
+            str(sidecar_cfg),
+        ],
+    )
+
+    # Auto-detects sidecar from YAML without --engine
+    val_auto = runner.invoke(app, ["validate", "--config", str(sidecar_cfg)])
+    assert val_auto.exit_code == 0
+    assert "(sidecar)" in val_auto.output
+
+    # Rejects explicit --engine mismatch against YAML format
+    val_mismatch = runner.invoke(
+        app, ["validate", "--engine", "litellm", "--config", str(sidecar_cfg)]
+    )
+    assert val_mismatch.exit_code != 0
+    assert "Engine mismatch" in val_mismatch.output
+
+    # init refuses to write invalid URL config and exits 1
+    bad_out = tmp_path / "should-not-exist.yaml"
+    init_bad = runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "litellm",
+            "--yes",
+            "--magpie-url",
+            "ftp://bad-scheme",
+            "--config",
+            str(bad_out),
+        ],
+    )
+    assert init_bad.exit_code != 0
+    assert not bad_out.exists()
+
+    # verify fails loudly when config is corrupt instead of falling back silently
+    corrupt_cfg = tmp_path / "corrupt.yaml"
+    corrupt_cfg.write_text("::not_yaml:: [", encoding="utf-8")
+    ver_corrupt = runner.invoke(app, ["verify", "--config", str(corrupt_cfg)])
+    assert ver_corrupt.exit_code != 0
+
+    # doctor reports unable-to-confirm warning when a2a_ok is None
+    litellm_cfg = tmp_path / "litellm.yaml"
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "litellm",
+            "--yes",
+            "--magpie-url",
+            "http://127.0.0.1:59999",
+            "--magpie-key",
+            "k",
+            "--upstream-model",
+            "gpt-5",
+            "--config",
+            str(litellm_cfg),
+        ],
+    )
+    monkeypatch.setattr(
+        "claude_auto_mode.cli.assess_litellm_runtime",
+        lambda: LiteLLMRuntimeReport(
+            status=LiteLLMStatus(
+                installed=True,
+                executable_path="/usr/local/bin/litellm",
+                version_text="1.114.0",
+                version_tuple=(1, 114, 0),
+                meets_minimum=True,
+                meets_recommended=True,
+            ),
+            a2a_ok=None,
+            socksio_ok=None,
+        ),
+    )
+    doc_res = runner.invoke(
+        app,
+        ["doctor", "--config", str(litellm_cfg), "--magpie-url", "http://127.0.0.1:59999"],
+        env={"COLUMNS": "200"},
+    )
+    assert "unable to confirm a2a-sdk runtime" in doc_res.output

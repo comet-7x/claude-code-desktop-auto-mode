@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import json
 from typing import Any
 
@@ -236,7 +238,7 @@ async def test_sidecar_streaming_injects_safeguard_results_into_message_delta() 
                     async for chunk in resp.aiter_bytes():
                         streamed_frames.extend(acc.feed(chunk))
                     streamed_frames.extend(acc.flush())
-                    assert acc.saw_message_delta
+                    assert any(f.event == "message_delta" for f in streamed_frames)
 
                 delta_frame = next(f for f in streamed_frames if f.event == "message_delta")
                 delta_json = delta_frame.json_data()
@@ -375,3 +377,198 @@ async def test_sidecar_fail_closed_startup_body_limit_rate_limit_and_auth_strip(
                 rate_resp = await client.get("/v1/models")
                 assert rate_resp.status_code == 429
                 assert rate_resp.json()["error"]["type"] == "rate_limit_error"
+
+
+@pytest.mark.asyncio
+async def test_sidecar_p0_p1_hardening_regressions() -> None:
+    seen_upstream_paths: list[str] = []
+    seen_upstream_queries: list[str] = []
+    seen_accept_encodings: list[str | None] = []
+    mode = "non_json"
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen_upstream_paths.append(request.url.path)
+        seen_upstream_queries.append(request.url.query.decode("ascii"))
+
+        if request.url.path == "/v1/messages":
+            seen_accept_encodings.append(request.headers.get("accept-encoding"))
+            if mode == "non_json":
+                return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+            if mode == "json_list":
+                return httpx.Response(200, json=[{"id": "not-a-dict"}])
+            if mode == "bad_json":
+                return httpx.Response(
+                    200, headers={"content-type": "application/json"}, content=b"{truncated"
+                )
+            if mode == "trailing_slash_tool":
+                payload_bytes = json.dumps(
+                    {
+                        "id": "msg_trailing",
+                        "content": [
+                            {"type": "tool_use", "id": "toolu_tr", "name": "Read", "input": {}}
+                        ],
+                    }
+                ).encode()
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json", "content-encoding": "gzip"},
+                    content=gzip.compress(payload_bytes),
+                )
+            if mode == "malformed_delta_stream":
+                sse = (
+                    b'event: message_start\ndata: {"type":"message_start","message":{"id":"m"}}\n\n'
+                    b"event: message_delta\ndata: {malformed\n\n"
+                    b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                )
+                return httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=sse
+                )
+            if mode == "connect_error":
+                raise httpx.ConnectError("down", request=request)
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"verdicts": {"toolu_tr": {"outcome": "not_flagged"}}}
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"proxied": True})
+
+    cfg = SidecarConfig(
+        master_key="sk-local",
+        upstream_base_url="http://user:topsecret@127.0.0.1:3425",
+        classifier_model="gpt-4o-mini",
+        max_concurrent_requests=1,
+    )
+    async with make_mock_gateway_client(upstream_handler=upstream) as upstream_client:
+        app = create_sidecar_app(cfg, http_client=upstream_client)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://sidecar") as client:
+                # P1-11: /healthz omits upstream/classifier topology
+                health = await client.get("/healthz")
+                assert health.status_code == 200
+                assert health.json() == {"status": "ok", "engine": "sidecar"}
+
+                # P1-3: Non-ASCII auth header / key returns 401 cleanly (not 500)
+                non_ascii = await client.get(
+                    "/v1/models",
+                    headers=[(b"authorization", b"Bearer \xe5\xaf\x86\xe9\x92\xa5-secret")],
+                )
+                assert non_ascii.status_code == 401
+
+                headers = {"x-api-key": "sk-local", "anthropic-beta": SAFEGUARDS_BETA_HEADER}
+                sg_payload = {
+                    "model": "gpt-5",
+                    "safeguards": [{"type": "dangerous_tool_use"}],
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+
+                # P0-3: Non-JSON, JSON list, and truncated JSON 200 responses become 502
+                for bad_mode in ("non_json", "json_list", "bad_json"):
+                    mode = bad_mode
+                    bad_resp = await client.post("/v1/messages", headers=headers, json=sg_payload)
+                    assert bad_resp.status_code == 502
+                    assert bad_resp.json()["error"]["type"] == "api_error"
+
+                # P0-4 + P1-4: /v1/messages/ safeguard enforcement and content-encoding strip
+                mode = "trailing_slash_tool"
+                tr_resp = await client.post("/v1/messages/", headers=headers, json=sg_payload)
+                assert tr_resp.status_code == 200
+                assert "content-encoding" not in {k.lower() for k in tr_resp.headers}
+                assert (
+                    tr_resp.json()["safeguard_results"][0]["status"]["tool_uses"]["toolu_tr"][
+                        "outcome"
+                    ]
+                    == "not_flagged"
+                )
+                assert seen_accept_encodings[-1] == "identity"
+
+                # P1-1: Malformed message_delta triggers synthetic fallback before message_stop
+                mode = "malformed_delta_stream"
+                stream_payload = {**sg_payload, "stream": True}
+                async with client.stream(
+                    "POST", "/v1/messages", headers=headers, json=stream_payload
+                ) as s_resp:
+                    assert s_resp.status_code == 200
+                    acc = SseStreamAccumulator()
+                    frames = []
+                    async for chunk in s_resp.aiter_bytes():
+                        frames.extend(acc.feed(chunk))
+                    frames.extend(acc.flush())
+                synth = [
+                    f
+                    for f in frames
+                    if f.event == "message_delta"
+                    and f.json_data()
+                    and isinstance(f.json_data().get("delta", {}).get("safeguard_results"), list)  # type: ignore[union-attr]
+                ]
+                assert len(synth) == 1
+
+                # P1-11: Upstream connect failure sanitizes URL credentials in 502 body
+                mode = "connect_error"
+                err_resp = await client.post("/v1/messages", headers=headers, json=sg_payload)
+                assert err_resp.status_code == 502
+                assert "topsecret" not in err_resp.text
+
+                # Repeated query parameters survive catch-all proxy forwarding
+                q_resp = await client.get(
+                    "/v1/custom?tag=a&tag=b", headers={"x-api-key": "sk-local"}
+                )
+                assert q_resp.status_code == 200
+                assert seen_upstream_paths[-1] == "/v1/custom"
+                assert seen_upstream_queries[-1] == "tag=a&tag=b"
+
+                # Concurrency slot saturation returns 429 cleanly and releases slot afterward
+                gate_entered = asyncio.Event()
+                gate_release = asyncio.Event()
+
+                async def blocking_upstream(request: httpx.Request) -> httpx.Response:
+                    gate_entered.set()
+                    await gate_release.wait()
+                    return httpx.Response(200, json={"ok": True})
+
+                slow_cfg = SidecarConfig(
+                    master_key="sk-local",
+                    classifier_model="gpt-4o-mini",
+                    max_concurrent_requests=1,
+                )
+                async with make_mock_gateway_client(upstream_handler=blocking_upstream) as s_client:
+                    slow_app = create_sidecar_app(slow_cfg, http_client=s_client)
+                    async with slow_app.router.lifespan_context(slow_app):
+                        s_transport = httpx.ASGITransport(app=slow_app)
+                        async with httpx.AsyncClient(
+                            transport=s_transport, base_url="http://sidecar"
+                        ) as slow_http:
+                            first_task = asyncio.create_task(
+                                slow_http.post(
+                                    "/v1/messages",
+                                    headers={"x-api-key": "sk-local"},
+                                    json={"model": "gpt-5", "messages": []},
+                                )
+                            )
+                            await gate_entered.wait()
+                            second_resp = await slow_http.post(
+                                "/v1/messages",
+                                headers={"x-api-key": "sk-local"},
+                                json={"model": "gpt-5", "messages": []},
+                            )
+                            assert second_resp.status_code == 429
+                            gate_release.set()
+                            first_resp = await first_task
+                            assert first_resp.status_code == 200
+
+                            third_resp = await slow_http.post(
+                                "/v1/messages",
+                                headers={"x-api-key": "sk-local"},
+                                json={"model": "gpt-5", "messages": []},
+                            )
+                            assert third_resp.status_code == 200

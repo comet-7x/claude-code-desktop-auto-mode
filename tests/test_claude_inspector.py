@@ -6,6 +6,8 @@ import json
 import plistlib
 from pathlib import Path
 
+import pytest
+
 from claude_auto_mode.claude_inspector import (
     assess_desktop_gateway_url,
     fix_claude_code_settings,
@@ -103,3 +105,46 @@ def test_inspect_claude_desktop_3p_records_parse_errors(tmp_path: Path) -> None:
 
     report = inspect_claude_desktop_3p(cfg_dir, managed_plist=tmp_path / "absent.plist")
     assert len(report.parse_errors) == 2
+
+
+def test_claude_inspector_malformed_url_unsafe_profile_and_action_validation(
+    tmp_path: Path,
+) -> None:
+    ok, reason = assess_desktop_gateway_url(
+        "http://[::1", expected_proxy_url="http://127.0.0.1:4000"
+    )
+    assert ok is False
+    assert reason is not None
+
+    cfg_dir = tmp_path / "Claude-3p" / "configLibrary"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "_meta.json").write_text(
+        json.dumps({"activeConfigId": "../escape"}), encoding="utf-8"
+    )
+    (cfg_dir / "other.json").write_text(
+        json.dumps({"gatewayUrl": "http://127.0.0.1:4000"}), encoding="utf-8"
+    )
+    unsafe_report = inspect_claude_desktop_3p(cfg_dir, managed_plist=tmp_path / "absent.plist")
+    assert any("Invalid active profile id" in err for err in unsafe_report.parse_errors)
+    assert unsafe_report.parse_errors != unsafe_report.notes
+
+    (cfg_dir / "_meta.json").write_text(
+        json.dumps({"activeConfigId": "missing-prof"}), encoding="utf-8"
+    )
+    missing_report = inspect_claude_desktop_3p(cfg_dir, managed_plist=tmp_path / "absent.plist")
+    assert missing_report.active_profile_path is None
+    assert any("was not found" in err for err in missing_report.parse_errors)
+
+    settings_path = tmp_path / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(
+        json.dumps({"env": {"CLAUDE_CODE_AUTO_MODE_SERVER": "0"}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Unsupported action"):
+        fix_claude_code_settings(settings_path, action="bogus")
+    # Rejected invalid action before writing any backup file
+    assert list(settings_path.parent.glob("settings.json.bak.*")) == []
+
+    settings_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="Could not parse"):
+        fix_claude_code_settings(settings_path, action="remove")

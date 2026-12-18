@@ -13,8 +13,14 @@ from claude_auto_mode.constants import (
     SAFEGUARDS_BETA_HEADER,
 )
 
-VerdictStatus = Literal["evaluated", "unavailable", "skipped"]
+VerdictStatus = Literal["evaluated", "unavailable"]
 VerdictOutcome = Literal["not_flagged", "flagged"]
+
+DEFAULT_MAX_SSE_BUFFER_CHARS = 8 * 1024 * 1024
+
+
+class SseBufferOverflowError(ValueError):
+    """Raised when an SSE stream exceeds max_buffer_chars without frame boundaries."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,18 +42,20 @@ class ToolVerdict:
     explanation: str | None = None
     reason: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.status == "evaluated" and self.outcome is None:
+            raise ValueError("Evaluated ToolVerdict requires an explicit outcome.")
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize verdict into Anthropic safeguard_results tool_uses entry format."""
         if self.status == "evaluated":
             payload: dict[str, Any] = {
                 "type": "evaluated",
-                "outcome": self.outcome or "not_flagged",
+                "outcome": self.outcome or "flagged",
             }
             if self.explanation:
                 payload["explanation"] = self.explanation
             return payload
-        if self.status == "skipped":
-            return {"type": "skipped"}
         payload = {"type": "unavailable"}
         if self.reason:
             payload["reason"] = self.reason
@@ -185,27 +193,15 @@ def has_safeguard_results(payload: Mapping[str, Any]) -> bool:
     return isinstance(delta, Mapping) and isinstance(delta.get("safeguard_results"), list)
 
 
-def build_safeguard_results(
-    verdicts: list[ToolVerdict],
-    *,
-    status_type: Literal["available", "unavailable"] = "available",
-    unavailable_reason: str | None = None,
-) -> list[dict[str, Any]]:
+def build_safeguard_results(verdicts: list[ToolVerdict]) -> list[dict[str, Any]]:
     """Construct an Anthropic-compliant safeguard_results array."""
-    if status_type == "unavailable":
-        status_obj: dict[str, Any] = {"type": "unavailable"}
-        if unavailable_reason:
-            status_obj["reason"] = unavailable_reason
-    else:
-        status_obj = {
-            "type": "available",
-            "tool_uses": {verdict.tool_use_id: verdict.to_dict() for verdict in verdicts},
-        }
-
     return [
         {
             "type": SAFEGUARD_TYPE_DANGEROUS_TOOL_USE,
-            "status": status_obj,
+            "status": {
+                "type": "available",
+                "tool_uses": {verdict.tool_use_id: verdict.to_dict() for verdict in verdicts},
+            },
         }
     ]
 
@@ -216,7 +212,9 @@ class SseFrame:
 
     event: str | None
     data: str
-    raw_lines: tuple[str, ...] = ()
+    id: str | None = None
+    retry: str | None = None
+    comments: tuple[str, ...] = ()
 
     def json_data(self) -> dict[str, Any] | None:
         """Decode frame data as JSON dictionary when valid."""
@@ -229,18 +227,22 @@ class SseFrame:
         return parsed if isinstance(parsed, dict) else None
 
     def encode(self) -> bytes:
-        """Serialize frame back to SSE wire bytes."""
-        lines: list[str] = []
+        """Serialize frame back to SSE wire bytes without splitting on U+2028/U+2029."""
+        lines: list[str] = list(self.comments)
+        if self.id is not None:
+            lines.append(f"id: {self.id}")
+        if self.retry is not None:
+            lines.append(f"retry: {self.retry}")
         if self.event:
             lines.append(f"event: {self.event}")
-        for data_line in self.data.splitlines() or [""]:
-            lines.append(f"data: {data_line}")
+        if self.data or (self.event is None and self.id is None and self.retry is None):
+            for data_line in self.data.split("\n"):
+                lines.append(f"data: {data_line}")
         return ("\n".join(lines) + "\n\n").encode("utf-8")
 
 
 @dataclass(slots=True)
 class _ActiveToolBlock:
-    index: int
     id: str
     name: str
     partial_json_chunks: list[str] = field(default_factory=list)
@@ -263,12 +265,13 @@ class _ActiveToolBlock:
 class SseStreamAccumulator:
     """Incremental SSE frame decoder that also collects streamed tool_use blocks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_buffer_chars: int = DEFAULT_MAX_SSE_BUFFER_CHARS) -> None:
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
+        self._pending_cr = False
+        self._max_buffer_chars = max_buffer_chars
         self._tool_blocks: dict[int, _ActiveToolBlock] = {}
         self.completed_tool_uses: list[ToolUseCall] = []
-        self.saw_message_delta = False
 
     def finalize_pending_tool_uses(self) -> list[ToolUseCall]:
         """Close any tool_use blocks that did not receive content_block_stop yet."""
@@ -277,10 +280,24 @@ class SseStreamAccumulator:
             self.completed_tool_uses.append(block.build_call())
         return self.completed_tool_uses
 
+    def _normalize_newlines(self, text: str, *, final: bool) -> str:
+        if self._pending_cr:
+            text = "\r" + text
+            self._pending_cr = False
+        if not final and text.endswith("\r"):
+            # Hold trailing CR across chunk boundary so split CRLF pairs normalize cleanly.
+            self._pending_cr = True
+            text = text[:-1]
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
     def feed(self, chunk: bytes) -> list[SseFrame]:
         """Feed raw UTF-8 chunk bytes and emit any complete SSE frames."""
-        text = self._decoder.decode(chunk, final=False).replace("\r\n", "\n")
-        self._buffer += text
+        decoded = self._decoder.decode(chunk, final=False)
+        self._buffer += self._normalize_newlines(decoded, final=False)
+        if len(self._buffer) > self._max_buffer_chars:
+            raise SseBufferOverflowError(
+                f"SSE buffer exceeded max_buffer_chars={self._max_buffer_chars}"
+            )
 
         frames: list[SseFrame] = []
         while "\n\n" in self._buffer:
@@ -294,9 +311,21 @@ class SseStreamAccumulator:
     def flush(self) -> list[SseFrame]:
         """Flush any trailing incomplete-delimited SSE frame at EOF."""
         frames: list[SseFrame] = []
-        tail_decoded = self._decoder.decode(b"", final=True).replace("\r\n", "\n")
-        self._buffer += tail_decoded
-        trailing = self._buffer.strip()
+        tail_decoded = self._decoder.decode(b"", final=True)
+        self._buffer += self._normalize_newlines(tail_decoded, final=True)
+        if len(self._buffer) > self._max_buffer_chars:
+            raise SseBufferOverflowError(
+                f"SSE buffer exceeded max_buffer_chars={self._max_buffer_chars}"
+            )
+
+        while "\n\n" in self._buffer:
+            raw_frame, self._buffer = self._buffer.split("\n\n", 1)
+            frame = self._parse_raw_frame(raw_frame)
+            if frame is not None:
+                self._observe_frame(frame)
+                frames.append(frame)
+
+        trailing = self._buffer.strip("\n")
         self._buffer = ""
         if trailing:
             frame = self._parse_raw_frame(trailing)
@@ -310,18 +339,32 @@ class SseStreamAccumulator:
         if not raw_frame.strip():
             return None
         event_name: str | None = None
+        frame_id: str | None = None
+        retry_val: str | None = None
         data_lines: list[str] = []
-        raw_lines = tuple(raw_frame.splitlines())
-        for line in raw_lines:
+        comments: list[str] = []
+        for line in raw_frame.split("\n"):
             if line.startswith(":"):
-                continue
-            if line.startswith("event:"):
-                event_name = line[6:].strip()
+                comments.append(line)
+            elif line.startswith("event:"):
+                event_name = line[6:].lstrip(" ")
             elif line.startswith("data:"):
-                data_lines.append(line[5:].lstrip())
-        if not data_lines and event_name is None:
+                data_lines.append(line[5:].lstrip(" "))
+            elif line.startswith("id:"):
+                frame_id = line[3:].lstrip(" ")
+            elif line.startswith("retry:"):
+                retry_val = line[6:].lstrip(" ")
+        if not data_lines and event_name is None and frame_id is None and retry_val is None:
+            if comments:
+                return SseFrame(event=None, data="", comments=tuple(comments))
             return None
-        return SseFrame(event=event_name, data="\n".join(data_lines), raw_lines=raw_lines)
+        return SseFrame(
+            event=event_name,
+            data="\n".join(data_lines),
+            id=frame_id,
+            retry=retry_val,
+            comments=tuple(comments),
+        )
 
     def _observe_frame(self, frame: SseFrame) -> None:
         payload = frame.json_data()
@@ -337,7 +380,6 @@ class SseStreamAccumulator:
                 tool_name = block.get("name")
                 if isinstance(tool_id, str) and isinstance(tool_name, str):
                     self._tool_blocks[idx] = _ActiveToolBlock(
-                        index=idx,
                         id=tool_id,
                         name=tool_name,
                         initial_input=block.get("input"),
@@ -362,18 +404,15 @@ class SseStreamAccumulator:
                 block = self._tool_blocks.pop(idx)
                 self.completed_tool_uses.append(block.build_call())
 
-        elif msg_type == "message_delta":
-            self.saw_message_delta = True
-
 
 def inject_safeguard_results_into_message_delta(
     frame: SseFrame,
     safeguard_results: list[dict[str, Any]],
-) -> SseFrame:
-    """Insert safeguard_results into a message_delta SSE frame unless already present."""
+) -> SseFrame | None:
+    """Insert safeguard_results into a message_delta frame; return None if frame is non-JSON."""
     payload = frame.json_data()
     if payload is None:
-        return frame
+        return None
     if has_safeguard_results(payload):
         return frame
 
@@ -386,6 +425,9 @@ def inject_safeguard_results_into_message_delta(
     return SseFrame(
         event=frame.event or "message_delta",
         data=json.dumps(updated, ensure_ascii=False),
+        id=frame.id,
+        retry=frame.retry,
+        comments=frame.comments,
     )
 
 

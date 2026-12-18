@@ -172,3 +172,40 @@ async def test_classifier_anthropic_protocol_mode() -> None:
             tool_calls=[ToolUseCall(id="toolu_1", name="Read", input_data={"file_path": "a"})],
         )
     assert res[0]["status"]["tool_uses"]["toolu_1"]["outcome"] == "not_flagged"
+
+
+@pytest.mark.asyncio
+async def test_classifier_handles_unparseable_and_missing_verdict_entries() -> None:
+    calls = [
+        ToolUseCall(id="toolu_1", name="Read", input_data={"file_path": "a"}),
+        ToolUseCall(id="toolu_2", name="Read", input_data={"file_path": "b"}),
+    ]
+
+    # 1. Non-JSON reply -> fail-closed 'flagged'
+    def non_json(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "I cannot decide"}}]})
+
+    async with make_mock_gateway_client(upstream_handler=non_json) as client:
+        res_bad = await SafeguardClassifier(
+            SidecarConfig(master_key="sk", classifier_model="fast"), client
+        ).evaluate_tool_calls(messages=[], tool_calls=calls)
+    assert res_bad[0]["status"]["tool_uses"]["toolu_1"]["outcome"] == "flagged"
+    assert res_bad[0]["status"]["tool_uses"]["toolu_2"]["outcome"] == "flagged"
+
+    # 2. Prose + JSON with one missing tool_use_id -> evaluated + fail-closed fallback
+    wrapped_json = json.dumps({"verdicts": {"toolu_1": {"outcome": "not_flagged"}}})
+
+    def partial(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": f"Analysis complete: {wrapped_json}"}}]},
+        )
+
+    async with make_mock_gateway_client(upstream_handler=partial) as client:
+        res_partial = await SafeguardClassifier(
+            SidecarConfig(master_key="sk", classifier_model="fast"), client
+        ).evaluate_tool_calls(messages=[], tool_calls=calls)
+    tool_uses = res_partial[0]["status"]["tool_uses"]
+    assert tool_uses["toolu_1"]["outcome"] == "not_flagged"
+    assert tool_uses["toolu_2"]["outcome"] == "flagged"
+    assert "missing_verdict" in tool_uses["toolu_2"]["explanation"]

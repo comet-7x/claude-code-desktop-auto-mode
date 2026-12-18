@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from claude_auto_mode.config import (
     SidecarConfig,
     build_clean_subprocess_env,
     build_litellm_config,
+    detect_config_engine,
     detect_proxy_env_vars,
     engine_config_targets_loopback_only,
     generate_master_key,
@@ -16,6 +19,7 @@ from claude_auto_mode.config import (
     load_yaml_file,
     mask_secret,
     normalize_openai_model_for_litellm,
+    sanitize_url_for_display,
     validate_litellm_config,
     validate_sidecar_config,
     write_yaml_file,
@@ -127,11 +131,20 @@ def test_helpers_mask_and_normalize() -> None:
         normalize_openai_model_for_litellm("anthropic/claude-sonnet") == "anthropic/claude-sonnet"
     )
     assert mask_secret("os.environ/MAGPIE_API_KEY") == "os.environ/MAGPIE_API_KEY"
-    assert mask_secret("sk-local-1234567890abcd") == "sk-loc...abcd"
+    assert mask_secret("sk-local-1234567890abcd") == "sk-l...abcd"
+    assert mask_secret("12345678901") == "***********"
     assert mask_secret("") == "<empty>"
     assert is_loopback_url("http://127.0.0.1:3425") is True
+    assert is_loopback_url("http://127.0.0.2:3425") is True
+    assert is_loopback_url("http://[0:0:0:0:0:0:0:1]:3425") is True
     assert is_loopback_url("http://localhost:4000/v1") is True
+    assert is_loopback_url("http://[::1") is False
     assert is_loopback_url("https://api.example.com/v1") is False
+    assert (
+        sanitize_url_for_display("https://user:secret@api.example.com:8443/v1?k=1#frag")
+        == "https://api.example.com:8443"
+    )
+    assert sanitize_url_for_display("http://[::1") == "<invalid-url>"
 
 
 def test_proxy_env_detection_and_loopback_target_inspection() -> None:
@@ -144,6 +157,7 @@ def test_proxy_env_detection_and_loopback_target_inspection() -> None:
     assert detect_proxy_env_vars(sample_env) == ["HTTP_PROXY", "all_proxy"]
     assert has_socks_proxy_env(sample_env) is True
     assert has_socks_proxy_env({"HTTP_PROXY": "http://127.0.0.1:7890"}) is False
+    assert has_socks_proxy_env({"ALL_PROXY": "http://127.0.0.1:7890"}) is False
 
     cleaned = build_clean_subprocess_env(sample_env)
     assert "HTTP_PROXY" not in cleaned
@@ -157,6 +171,7 @@ def test_proxy_env_detection_and_loopback_target_inspection() -> None:
         magpie_openai_base_url="http://127.0.0.1:3425/v1",
     )
     assert engine_config_targets_loopback_only("litellm", loopback_cfg) is True
+    assert detect_config_engine(loopback_cfg) == "litellm"
 
     remote_cfg = build_litellm_config(
         coding_model_name="my-coding-model",
@@ -164,3 +179,68 @@ def test_proxy_env_detection_and_loopback_target_inspection() -> None:
         magpie_openai_base_url="https://api.openai.com/v1",
     )
     assert engine_config_targets_loopback_only("litellm", remote_cfg) is False
+    assert (
+        detect_config_engine(SidecarConfig(master_key="sk", classifier_model="m").to_dict())
+        == "sidecar"
+    )
+
+
+def test_sidecar_strict_from_dict_literal_limits_and_classifier_key_isolation() -> None:
+    with pytest.raises(ValueError, match="master_key"):
+        SidecarConfig.from_dict({"server": {"master_key": None}, "classifier": {"model": "m"}})
+    with pytest.raises(ValueError, match="allow_non_loopback"):
+        SidecarConfig.from_dict(
+            {
+                "server": {"master_key": "sk", "allow_non_loopback": "false"},
+                "classifier": {"model": "m"},
+            }
+        )
+    with pytest.raises(ValueError, match="port"):
+        SidecarConfig.from_dict(
+            {"server": {"master_key": "sk", "port": True}, "classifier": {"model": "m"}}
+        )
+    with pytest.raises(ValueError, match="rate_limit_rpm"):
+        SidecarConfig.from_dict(
+            {"server": {"master_key": "sk", "rate_limit_rpm": 0.9}, "classifier": {"model": "m"}}
+        )
+
+    # Loopback classifier inherits loopback upstream api_key
+    lb_loaded = SidecarConfig.from_dict(
+        {
+            "server": {"master_key": "sk-1"},
+            "upstream": {"base_url": "http://127.0.0.1:3425", "api_key": "magpie-secret"},
+            "classifier": {"base_url": "http://127.0.0.1:3425/v1", "model": "gpt-4o-mini"},
+        }
+    )
+    assert lb_loaded.classifier_api_key == "magpie-secret"
+
+    # Non-loopback classifier MUST NOT inherit upstream api_key
+    remote_cls = SidecarConfig.from_dict(
+        {
+            "server": {"master_key": "sk-1"},
+            "upstream": {"base_url": "http://127.0.0.1:3425", "api_key": "magpie-secret"},
+            "classifier": {"base_url": "https://external.example/v1", "model": "gpt-4o-mini"},
+        }
+    )
+    assert remote_cls.classifier_api_key == ""
+    codes = {i.code for i in validate_sidecar_config(remote_cls)}
+    assert "MISSING_CLASSIFIER_API_KEY" in codes
+
+    # Invalid runtime Literal overrides and non-positive transcript limits fail validation
+    bad_cfg = SidecarConfig(
+        master_key="sk-1",
+        classifier_model="gpt-4o-mini",
+        fail_mode="allow",  # type: ignore[arg-type]
+        classifier_protocol="grpc",  # type: ignore[arg-type]
+        upstream_safeguards_mode="bypass",  # type: ignore[arg-type]
+        transcript_char_budget=0,
+        transcript_entry_char_limit=-5,
+        tool_result_char_limit=0,
+    )
+    bad_codes = {i.code for i in validate_sidecar_config(bad_cfg)}
+    assert {
+        "INVALID_FAIL_MODE",
+        "INVALID_CLASSIFIER_PROTOCOL",
+        "INVALID_SAFEGUARDS_MODE",
+        "INVALID_TRANSCRIPT_LIMIT",
+    }.issubset(bad_codes)

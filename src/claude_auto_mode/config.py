@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import yaml
 
@@ -19,6 +21,7 @@ from claude_auto_mode.constants import (
     DEFAULT_LITELLM_CONFIG_PATH,
     DEFAULT_MAGPIE_BASE_URL,
     DEFAULT_MAGPIE_OPENAI_BASE_URL,
+    DEFAULT_MAGPIE_PORT,
     DEFAULT_MAX_CONCURRENT_REQUESTS,
     DEFAULT_MAX_REQUEST_BODY_BYTES,
     DEFAULT_PROXY_PORT,
@@ -53,15 +56,58 @@ PROXY_ENV_VARS: tuple[str, ...] = (
 LOOPBACK_NO_PROXY = "127.0.0.1,localhost,::1"
 
 
+def safe_parse_url(url: str) -> ParseResult | None:
+    """Parse a URL safely, returning None instead of raising ValueError on malformed URLs."""
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlparse(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return None
+    return parsed
+
+
+def safe_url_port(parsed: ParseResult | None) -> int | None:
+    """Extract port safely from a ParseResult without raising ValueError."""
+    if parsed is None:
+        return None
+    try:
+        return parsed.port
+    except ValueError:
+        return None
+
+
+def sanitize_url_for_display(url: str) -> str:
+    """Return scheme://host[:port] with credentials, query strings, and fragments stripped."""
+    parsed = safe_parse_url(url)
+    if parsed is None or not parsed.scheme or not parsed.hostname:
+        return "<invalid-url>"
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    port = safe_url_port(parsed)
+    return f"{parsed.scheme}://{host}:{port}" if port is not None else f"{parsed.scheme}://{host}"
+
+
 def is_loopback_host(host: str) -> bool:
-    """Return True when host is an explicit loopback host."""
-    return host.strip().lower() in {"127.0.0.1", "localhost", "::1"}
+    """Return True when host is localhost or any IPv4/IPv6 loopback address."""
+    cleaned = host.strip().strip("[]").lower()
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
 
 
 def is_loopback_url(url: str) -> bool:
     """Return True when url targets a loopback host (safe to bypass HTTP/SOCKS env proxies)."""
-    host = (urlparse(url).hostname or "").lower()
-    return is_loopback_host(host)
+    parsed = safe_parse_url(url)
+    if parsed is None or not parsed.hostname:
+        return False
+    return is_loopback_host(parsed.hostname)
 
 
 def detect_proxy_env_vars(environ: Mapping[str, str] | None = None) -> list[str]:
@@ -71,13 +117,18 @@ def detect_proxy_env_vars(environ: Mapping[str, str] | None = None) -> list[str]
 
 
 def has_socks_proxy_env(environ: Mapping[str, str] | None = None) -> bool:
-    """Return True if any configured proxy env var uses SOCKS or ALL_PROXY/SOCKS_PROXY."""
+    """Return True if an active proxy var has a SOCKS scheme (or schemeless SOCKS_PROXY)."""
     env = os.environ if environ is None else environ
     for name in PROXY_ENV_VARS:
-        val = env.get(name, "").strip().lower()
-        if not val:
+        raw_val = env.get(name, "").strip()
+        if not raw_val:
             continue
-        if name.lower().startswith(("socks", "all_")) or val.startswith("socks"):
+        lower = raw_val.lower()
+        if "://" in lower:
+            parsed = safe_parse_url(lower)
+            if parsed is not None and parsed.scheme.startswith("socks"):
+                return True
+        elif name.lower().startswith("socks"):
             return True
     return False
 
@@ -95,7 +146,25 @@ def build_clean_subprocess_env(environ: Mapping[str, str] | None = None) -> dict
 def validate_http_url(url: str, *, field_name: str) -> list[ValidationIssue]:
     """Validate that url is a syntactically valid http(s) URL with host and valid port."""
     cleaned = url.strip()
-    parsed = urlparse(cleaned)
+    if not cleaned:
+        return [
+            ValidationIssue(
+                severity="error",
+                code="INVALID_URL",
+                message=f"{field_name} must be a valid http:// or https:// URL with a host.",
+            )
+        ]
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        return [
+            ValidationIssue(
+                severity="error",
+                code="INVALID_URL_PORT",
+                message=f"{field_name} specifies an invalid URL or port.",
+            )
+        ]
     issues: list[ValidationIssue] = []
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         issues.append(
@@ -103,17 +172,6 @@ def validate_http_url(url: str, *, field_name: str) -> list[ValidationIssue]:
                 severity="error",
                 code="INVALID_URL",
                 message=f"{field_name} must be a valid http:// or https:// URL with a host.",
-            )
-        )
-        return issues
-    try:
-        port = parsed.port
-    except ValueError:
-        issues.append(
-            ValidationIssue(
-                severity="error",
-                code="INVALID_URL_PORT",
-                message=f"{field_name} specifies an invalid port.",
             )
         )
         return issues
@@ -134,9 +192,9 @@ def mask_secret(value: str | None) -> str:
         return "<empty>"
     if value.startswith("os.environ/"):
         return value
-    if len(value) <= 10:
+    if len(value) < 16:
         return "*" * len(value)
-    return f"{value[:6]}...{value[-4:]}"
+    return f"{value[:4]}...{value[-4:]}"
 
 
 def normalize_openai_model_for_litellm(model_id: str) -> str:
@@ -232,65 +290,90 @@ class SidecarConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SidecarConfig:
-        """Build a SidecarConfig from a parsed YAML dictionary."""
+        """Build a SidecarConfig from a parsed YAML dictionary with strict field typing."""
         server = _as_dict(raw.get("server"), "server")
         upstream = _as_dict(raw.get("upstream"), "upstream")
         classifier = _as_dict(raw.get("classifier"), "classifier")
 
-        aliases_raw = upstream.get("model_aliases") or {}
+        aliases_raw = upstream.get("model_aliases")
+        if aliases_raw is None:
+            aliases_raw = {}
         if not isinstance(aliases_raw, dict):
             raise ValueError("'upstream.model_aliases' must be a mapping")
-        aliases = {str(k): str(v) for k, v in aliases_raw.items()}
+        aliases: dict[str, str] = {}
+        for k, v in aliases_raw.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError("'upstream.model_aliases' keys and values must be strings")
+            aliases[k] = v
 
-        protocol = str(classifier.get("protocol", "openai"))
+        protocol = _get_str(classifier, "protocol", "openai", "classifier")
         if protocol not in ("openai", "anthropic"):
             raise ValueError("classifier.protocol must be 'openai' or 'anthropic'")
 
-        safeguards_mode = str(upstream.get("safeguards_mode", "strip"))
+        safeguards_mode = _get_str(upstream, "safeguards_mode", "strip", "upstream")
         if safeguards_mode not in ("strip", "passthrough"):
             raise ValueError("upstream.safeguards_mode must be 'strip' or 'passthrough'")
 
-        fail_mode = str(classifier.get("fail_mode", "flag"))
+        fail_mode = _get_str(classifier, "fail_mode", "flag", "classifier")
         if fail_mode not in ("unavailable", "flag"):
             raise ValueError("classifier.fail_mode must be 'unavailable' or 'flag'")
 
-        custom_prompt = classifier.get("custom_policy_prompt")
+        custom_prompt_raw = classifier.get("custom_policy_prompt")
+        if custom_prompt_raw is not None and not isinstance(custom_prompt_raw, str):
+            raise ValueError("'classifier.custom_policy_prompt' must be a string")
+
+        upstream_url = _get_str(upstream, "base_url", DEFAULT_MAGPIE_BASE_URL, "upstream").rstrip(
+            "/"
+        )
+        upstream_api_key = _get_str(upstream, "api_key", "", "upstream")
+        classifier_url = _get_str(
+            classifier, "base_url", DEFAULT_MAGPIE_OPENAI_BASE_URL, "classifier"
+        ).rstrip("/")
+
+        if "api_key" in classifier:
+            classifier_api_key = _get_str(classifier, "api_key", "", "classifier")
+        elif is_loopback_url(upstream_url) and is_loopback_url(classifier_url):
+            classifier_api_key = upstream_api_key
+        else:
+            classifier_api_key = ""
+
         return cls(
-            host=str(server.get("host", DEFAULT_HOST)),
-            port=int(server.get("port", DEFAULT_PROXY_PORT)),
-            master_key=str(server.get("master_key", "")),
-            allow_unauthenticated=bool(server.get("allow_unauthenticated", False)),
-            allow_non_loopback=bool(server.get("allow_non_loopback", False)),
-            max_request_body_bytes=int(
-                server.get("max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES)
+            host=_get_str(server, "host", DEFAULT_HOST, "server"),
+            port=_get_int(server, "port", DEFAULT_PROXY_PORT, "server"),
+            master_key=_get_str(server, "master_key", "", "server"),
+            allow_unauthenticated=_get_bool(server, "allow_unauthenticated", False, "server"),
+            allow_non_loopback=_get_bool(server, "allow_non_loopback", False, "server"),
+            max_request_body_bytes=_get_int(
+                server, "max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES, "server"
             ),
-            max_concurrent_requests=int(
-                server.get("max_concurrent_requests", DEFAULT_MAX_CONCURRENT_REQUESTS)
+            max_concurrent_requests=_get_int(
+                server, "max_concurrent_requests", DEFAULT_MAX_CONCURRENT_REQUESTS, "server"
             ),
-            rate_limit_rpm=int(server.get("rate_limit_rpm", DEFAULT_RATE_LIMIT_RPM)),
-            upstream_base_url=str(upstream.get("base_url", DEFAULT_MAGPIE_BASE_URL)).rstrip("/"),
-            upstream_api_key=str(upstream.get("api_key", "")),
-            classifier_base_url=str(
-                classifier.get("base_url", DEFAULT_MAGPIE_OPENAI_BASE_URL)
-            ).rstrip("/"),
-            classifier_api_key=str(classifier.get("api_key", upstream.get("api_key", ""))),
-            classifier_model=strip_provider_prefix(str(classifier.get("model", ""))),
+            rate_limit_rpm=_get_int(server, "rate_limit_rpm", DEFAULT_RATE_LIMIT_RPM, "server"),
+            upstream_base_url=upstream_url,
+            upstream_api_key=upstream_api_key,
+            classifier_base_url=classifier_url,
+            classifier_api_key=classifier_api_key,
+            classifier_model=strip_provider_prefix(_get_str(classifier, "model", "", "classifier")),
             classifier_protocol=protocol,  # type: ignore[arg-type]
-            classifier_timeout_seconds=float(
-                classifier.get("timeout_seconds", DEFAULT_CLASSIFIER_TIMEOUT_SECONDS)
+            classifier_timeout_seconds=_get_number(
+                classifier, "timeout_seconds", DEFAULT_CLASSIFIER_TIMEOUT_SECONDS, "classifier"
             ),
-            tool_result_char_limit=int(
-                classifier.get("tool_result_char_limit", DEFAULT_TOOL_RESULT_CHAR_LIMIT)
+            tool_result_char_limit=_get_int(
+                classifier, "tool_result_char_limit", DEFAULT_TOOL_RESULT_CHAR_LIMIT, "classifier"
             ),
-            transcript_char_budget=int(
-                classifier.get("transcript_char_budget", DEFAULT_TRANSCRIPT_CHAR_BUDGET)
+            transcript_char_budget=_get_int(
+                classifier, "transcript_char_budget", DEFAULT_TRANSCRIPT_CHAR_BUDGET, "classifier"
             ),
-            transcript_entry_char_limit=int(
-                classifier.get("transcript_entry_char_limit", DEFAULT_TRANSCRIPT_ENTRY_CHAR_LIMIT)
+            transcript_entry_char_limit=_get_int(
+                classifier,
+                "transcript_entry_char_limit",
+                DEFAULT_TRANSCRIPT_ENTRY_CHAR_LIMIT,
+                "classifier",
             ),
             upstream_safeguards_mode=safeguards_mode,  # type: ignore[arg-type]
             fail_mode=fail_mode,  # type: ignore[arg-type]
-            custom_policy_prompt=str(custom_prompt) if custom_prompt is not None else None,
+            custom_policy_prompt=custom_prompt_raw,
             model_aliases=aliases,
         )
 
@@ -301,6 +384,42 @@ def _as_dict(value: Any, section: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Section '{section}' must be a mapping")
     return value
+
+
+def _get_str(mapping: Mapping[str, Any], key: str, default: str, section: str) -> str:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if not isinstance(val, str):
+        raise ValueError(f"'{section}.{key}' must be a string, got {type(val).__name__}")
+    return val
+
+
+def _get_bool(mapping: Mapping[str, Any], key: str, default: bool, section: str) -> bool:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"'{section}.{key}' must be a boolean, got {type(val).__name__}")
+    return val
+
+
+def _get_int(mapping: Mapping[str, Any], key: str, default: int, section: str) -> int:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"'{section}.{key}' must be an integer, got {type(val).__name__}")
+    return val
+
+
+def _get_number(mapping: Mapping[str, Any], key: str, default: float, section: str) -> float:
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"'{section}.{key}' must be a number, got {type(val).__name__}")
+    return float(val)
 
 
 def build_litellm_config(
@@ -411,11 +530,30 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
 
         model_ref = params.get("model")
         raw_api_base = params.get("api_base")
-        api_base = str(raw_api_base or "")
+        api_base = raw_api_base if isinstance(raw_api_base, str) else ""
         if raw_api_base is not None:
-            issues.extend(
-                validate_http_url(api_base, field_name=f"model_list[{idx}].litellm_params.api_base")
-            )
+            if not isinstance(raw_api_base, str):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="INVALID_URL",
+                        message=f"model_list[{idx}].litellm_params.api_base must be a string.",
+                    )
+                )
+            else:
+                issues.extend(
+                    validate_http_url(
+                        api_base, field_name=f"model_list[{idx}].litellm_params.api_base"
+                    )
+                )
+
+        parsed_base = safe_parse_url(api_base)
+        is_magpie = (
+            parsed_base is not None
+            and safe_url_port(parsed_base) == DEFAULT_MAGPIE_PORT
+            and is_loopback_url(api_base)
+        )
+        safe_base = sanitize_url_for_display(api_base) if api_base else "<unset>"
         if not isinstance(model_ref, str) or not model_ref.strip():
             issues.append(
                 ValidationIssue(
@@ -425,26 +563,26 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
                 )
             )
         else:
-            if ":3425" in api_base and "/" not in model_ref:
+            if is_magpie and "/" not in model_ref:
                 issues.append(
                     ValidationIssue(
                         severity="warning",
                         code="MISSING_OPENAI_PREFIX",
                         message=(
-                            f"Model '{model_ref}' targets Magpie ({api_base}) without 'openai/' "
+                            f"Model '{model_ref}' targets Magpie ({safe_base}) without 'openai/' "
                             "prefix; OpenAI-compatible Magpie endpoints normally require "
                             "'openai/<model_id>'."
                         ),
                     )
                 )
-            if isinstance(name, str) and "claude" in name.lower() and ":3425" in api_base:
+            if isinstance(name, str) and "claude" in name.lower() and is_magpie:
                 issues.append(
                     ValidationIssue(
                         severity="warning",
                         code="CLAUDE_NAME_SKIPS_CLASSIFIER",
                         message=(
                             f"model_name '{name}' contains 'claude' while targeting Magpie "
-                            f"({api_base}). LiteLLM skips safeguards_classifier_model for "
+                            f"({safe_base}). LiteLLM skips safeguards_classifier_model for "
                             "models containing 'claude'; rename model_name (e.g. my-coding-model)."
                         ),
                     )
@@ -496,14 +634,13 @@ def validate_litellm_config(raw: dict[str, Any]) -> list[ValidationIssue]:
                 ),
             )
         )
-    elif master_key == "sk-local-litellm-1234":
+    elif master_key in {"sk-local-litellm-1234", "sk-local-litellm-change-me"}:
         issues.append(
             ValidationIssue(
                 severity="warning",
                 code="DEFAULT_MASTER_KEY",
                 message=(
-                    "Using example master_key 'sk-local-litellm-1234'; "
-                    "consider rotating to a random key."
+                    f"Using example master_key '{master_key}'; consider rotating to a random key."
                 ),
             )
         )
@@ -515,17 +652,58 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
     """Validate a SidecarConfig instance."""
     issues: list[ValidationIssue] = []
 
-    if not (1 <= cfg.port <= 65535):
+    if isinstance(cfg.port, bool) or not isinstance(cfg.port, int) or not (1 <= cfg.port <= 65535):
         issues.append(
             ValidationIssue(
                 severity="error",
                 code="INVALID_PORT",
-                message=f"server.port must be between 1 and 65535, got {cfg.port}.",
+                message=f"server.port must be an integer between 1 and 65535, got {cfg.port!r}.",
+            )
+        )
+
+    if cfg.classifier_protocol not in ("openai", "anthropic"):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_CLASSIFIER_PROTOCOL",
+                message="classifier.protocol must be 'openai' or 'anthropic'.",
+            )
+        )
+    if cfg.upstream_safeguards_mode not in ("strip", "passthrough"):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_SAFEGUARDS_MODE",
+                message="upstream.safeguards_mode must be 'strip' or 'passthrough'.",
+            )
+        )
+    if cfg.fail_mode not in ("unavailable", "flag"):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_FAIL_MODE",
+                message="classifier.fail_mode must be 'unavailable' or 'flag'.",
             )
         )
 
     issues.extend(validate_http_url(cfg.upstream_base_url, field_name="upstream.base_url"))
     issues.extend(validate_http_url(cfg.classifier_base_url, field_name="classifier.base_url"))
+
+    if (
+        cfg.classifier_base_url
+        and not is_loopback_url(cfg.classifier_base_url)
+        and not cfg.classifier_api_key.strip()
+    ):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="MISSING_CLASSIFIER_API_KEY",
+                message=(
+                    "classifier.api_key is required when classifier.base_url is non-loopback "
+                    "(upstream.api_key is not inherited across remote endpoints)."
+                ),
+            )
+        )
 
     if not cfg.classifier_model.strip():
         issues.append(
@@ -554,6 +732,31 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                     f"Claude's {CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS}s check timeout; "
                     "20-25s is safer."
                 ),
+            )
+        )
+
+    if cfg.tool_result_char_limit <= 0:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_TRANSCRIPT_LIMIT",
+                message="classifier.tool_result_char_limit must be greater than 0.",
+            )
+        )
+    if cfg.transcript_char_budget <= 0:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_TRANSCRIPT_LIMIT",
+                message="classifier.transcript_char_budget must be greater than 0.",
+            )
+        )
+    if cfg.transcript_entry_char_limit <= 0:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_TRANSCRIPT_LIMIT",
+                message="classifier.transcript_entry_char_limit must be greater than 0.",
             )
         )
 
@@ -644,13 +847,37 @@ def load_yaml_file(path: Path) -> dict[str, Any]:
 
 
 def write_yaml_file(path: Path, data: dict[str, Any], *, mode: int = 0o600) -> Path:
-    """Write YAML configuration safely with restrictive file permissions."""
+    """Write YAML configuration atomically with restrictive file permissions."""
     expanded = path.expanduser()
     expanded.parent.mkdir(parents=True, exist_ok=True)
     rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    expanded.write_text(rendered, encoding="utf-8")
-    expanded.chmod(mode)
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=expanded.parent,
+        prefix=f".{expanded.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+        tmp_path.replace(expanded)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return expanded
+
+
+def detect_config_engine(raw: Mapping[str, Any]) -> EngineType | None:
+    """Infer engine type from parsed YAML structure, or None if ambiguous/unrecognized."""
+    has_litellm = "model_list" in raw or "general_settings" in raw
+    has_sidecar = "server" in raw or "upstream" in raw or "classifier" in raw
+    if has_litellm and not has_sidecar:
+        return "litellm"
+    if has_sidecar and not has_litellm:
+        return "sidecar"
+    return None
 
 
 def default_config_path(engine: EngineType) -> Path:

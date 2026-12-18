@@ -362,12 +362,3 @@ class SafeguardClassifier:
             status="unavailable",
             reason=reason,
         )
-
-    def _fallback_results(
-        self,
-        tool_calls: Sequence[ToolUseCall],
-        *,
-        reason: str,
-    ) -> list[dict[str, Any]]:
-        verdicts = [self._fallback_single_verdict(call.id, reason=reason) for call in tool_calls]
-        return build_safeguard_results(verdicts)

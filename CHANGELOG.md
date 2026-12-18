@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed & Hardened
+
+- **Linear-time deterministic rules & broader tool coverage (`safeguard/rules.py`)**: replaced quadratic regex lookaheads on `CREDENTIAL_EXFILTRATION` and `DESTRUCTIVE_GIT_FORCE_PUSH`, bounded inspected input size (`256 KiB` head+tail window), and added case-insensitive + `mcp__*` normalized matching (including `NotebookEdit` and `Grep`).
+- **Fail-closed Sidecar protocol & proxy enforcement (`safeguard/protocol.py`, `safeguard/server.py`)**:
+  - Normalized split-chunk CRLF sequences safely with `_pending_cr` and switched line splitting to `.split("\n")` to preserve `U+2028`/`U+2029` inside JSON frames.
+  - Enforced `8 MiB` SSE buffer caps (`SseBufferOverflowError`), preserved SSE `id` / `retry` / comment lines, required non-null `outcome` when `ToolVerdict.status == "evaluated"`, and deferred `injected = True` until `inject_safeguard_results_into_message_delta` succeeds.
+  - Normalized trailing slashes (`/v1/messages/`, `/v1/models/`), returned `502 api_error` when upstream returns non-JSON/list/malformed-JSON `200` on safeguard-enabled requests, stripped `content-encoding` + sent `accept-encoding: identity`, used UTF-8 `hmac.compare_digest` in bearer auth, preserved repeated query parameters in fallback forwarding, sanitized error URLs, and removed topology fields from unauthenticated `/health` / `/healthz`.
+- **Strict config parsing & secret isolation (`config.py`)**: rejected `null`/coerced booleans/floats in `SidecarConfig.from_dict`, re-validated `Literal` modes and positive transcript limits, prevented remote `classifier.base_url` from inheriting loopback `upstream.api_key`, fixed IPv4/IPv6 loopback (`ipaddress`) and SOCKS scheme checks, avoided exposing short secrets in `mask_secret`, and made `write_yaml_file` + `.claude/settings.json` writes atomic (`0600` temp file + rename).
+- **CLI, Probe & LaunchAgent reliability (`cli.py`, `probe.py`, `service.py`, `claude_inspector.py`)**:
+  - Auto-detected engine from YAML structure when `--config` is passed and rejected conflicting `--engine` flags.
+  - Unified LiteLLM runtime diagnostics (`assess_litellm_runtime`) across `start`, `doctor`, and `service install`, surfacing `None` (unconfirmable) probes cleanly and always applying clean loopback `NO_PROXY` env in `cam start`.
+  - Shared `prepare_launch_agent_spec` between `service print-plist` and `service install`, and rolled back + re-bootstrapped prior LaunchAgent plists on `launchctl bootstrap` failure.
+  - Hardened URL parsing (`safe_parse_url`, `sanitize_url_for_display`) across `config`, `probe`, `claude_inspector`, and `doctor`; validated `cam init` before writing files and surfaced corrupt config errors in `cam verify`; stopped duplicating `parse_errors` into `notes` in `inspect_claude_desktop_3p`; validated `action` before backup in `fix_claude_code_settings`.
+
 ### Security & Reliability Hardening
 
 - **Fail-closed `cam verify` probe**: require at least one emitted `tool_use` block and a valid `evaluated` verdict (`not_flagged` or `flagged`) for every tool call instead of warning on missing evaluations.

@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
+from claude_auto_mode.config import is_loopback_host, safe_parse_url, safe_url_port
 from claude_auto_mode.constants import (
     CLAUDE_AUTO_MODE_SERVER_ENV_KEY,
     CLAUDE_DESKTOP_SERVER_CHECKS_KEY,
     DEFAULT_CLAUDE_3P_DIR,
     DEFAULT_CLAUDE_SETTINGS_PATH,
+    DEFAULT_MAGPIE_PORT,
     MANAGED_CLAUDE_PLIST_PATH,
 )
 
@@ -63,12 +66,22 @@ def assess_desktop_gateway_url(
             "(missing or encrypted in Claude-3p profile)",
         )
 
-    parsed = urlparse(gateway_url.strip())
-    expected = urlparse(expected_proxy_url.strip())
-    path = parsed.path.rstrip("/")
+    parsed = safe_parse_url(gateway_url)
+    expected = safe_parse_url(expected_proxy_url)
+    if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return (False, f"gateway_url={gateway_url!r} is not a valid HTTP(S) URL")
+    if expected is None or not expected.scheme or not expected.hostname:
+        return (False, f"expected_proxy_url={expected_proxy_url!r} is not a valid URL")
 
-    if ":3425" in gateway_url or parsed.port == 3425:
-        return (False, f"gateway_url={gateway_url} still points to Magpie (:3425)")
+    path = parsed.path.rstrip("/")
+    parsed_port = safe_url_port(parsed)
+    expected_port = safe_url_port(expected)
+
+    if parsed_port == DEFAULT_MAGPIE_PORT:
+        return (
+            False,
+            f"gateway_url={gateway_url} still points to Magpie (:{DEFAULT_MAGPIE_PORT})",
+        )
     if path.endswith("/v1"):
         return (
             False,
@@ -76,16 +89,19 @@ def assess_desktop_gateway_url(
             f"(Claude Desktop expects {expected_proxy_url} without /v1)",
         )
 
-    actual_host = (parsed.hostname or "").lower()
-    expected_host = (expected.hostname or "").lower()
-    loopback = {"127.0.0.1", "localhost", "::1"}
+    actual_host = parsed.hostname.lower()
+    expected_host = expected.hostname.lower()
     hosts_match = actual_host == expected_host or (
-        actual_host in loopback and expected_host in loopback
+        is_loopback_host(actual_host) and is_loopback_host(expected_host)
     )
-    actual_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    expected_port = expected.port or (443 if expected.scheme == "https" else 80)
+    resolved_actual_port = parsed_port or (443 if parsed.scheme == "https" else 80)
+    resolved_expected_port = expected_port or (443 if expected.scheme == "https" else 80)
 
-    if parsed.scheme != expected.scheme or not hosts_match or actual_port != expected_port:
+    if (
+        parsed.scheme != expected.scheme
+        or not hosts_match
+        or resolved_actual_port != resolved_expected_port
+    ):
         return (
             False,
             f"gateway_url={gateway_url} does not match expected proxy {expected_proxy_url}",
@@ -154,28 +170,46 @@ def inspect_claude_code_settings(
     )
 
 
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+        tmp_path.replace(path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def fix_claude_code_settings(
     path: Path = DEFAULT_CLAUDE_SETTINGS_PATH,
     *,
     action: str = "remove",
 ) -> Path | None:
-    """Create a timestamped backup and remove or set CLAUDE_CODE_AUTO_MODE_SERVER='1'."""
+    """Validate action, create a timestamped backup, and update CLAUDE_CODE_AUTO_MODE_SERVER."""
+    if action not in ("remove", "enable"):
+        raise ValueError(f"Unsupported action: {action!r}")
+
     expanded = path.expanduser()
     if not expanded.exists():
         if action == "remove":
             return None
-        expanded.parent.mkdir(parents=True, exist_ok=True)
-        expanded.write_text(
-            json.dumps({"env": {CLAUDE_AUTO_MODE_SERVER_ENV_KEY: "1"}}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        _atomic_write_json(expanded, {"env": {CLAUDE_AUTO_MODE_SERVER_ENV_KEY: "1"}})
         return None
 
-    raw = json.loads(expanded.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(expanded.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not parse {expanded} as JSON: {exc}") from exc
+
     if not isinstance(raw, dict):
         raise ValueError(f"{expanded} must contain a JSON object.")
 
-    stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     backup_path = expanded.with_name(f"{expanded.name}.bak.{stamp}")
     shutil.copy2(expanded, backup_path)
 
@@ -186,17 +220,15 @@ def fix_claude_code_settings(
             env_block.pop(CLAUDE_AUTO_MODE_SERVER_ENV_KEY, None)
             if not env_block:
                 raw.pop("env", None)
-    elif action == "enable":
+    else:
         raw.pop(CLAUDE_AUTO_MODE_SERVER_ENV_KEY, None)
         env_block = raw.get("env")
         if not isinstance(env_block, dict):
             env_block = {}
             raw["env"] = env_block
         env_block[CLAUDE_AUTO_MODE_SERVER_ENV_KEY] = "1"
-    else:
-        raise ValueError(f"Unsupported action: {action!r}")
 
-    expanded.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_json(expanded, raw)
     return backup_path
 
 
@@ -215,6 +247,16 @@ def _find_key_recursive(obj: Any, target_keys: tuple[str, ...]) -> Any:
             if found is not None:
                 return found
     return None
+
+
+def _is_safe_profile_id(profile_id: str) -> bool:
+    return (
+        bool(profile_id)
+        and "/" not in profile_id
+        and "\\" not in profile_id
+        and ".." not in profile_id
+        and Path(profile_id).name == profile_id
+    )
 
 
 def inspect_claude_desktop_3p(
@@ -238,9 +280,9 @@ def inspect_claude_desktop_3p(
                 f"Managed MDM plist detected at {managed_plist}; MDM overrides local 3P profiles."
             )
         except (OSError, plistlib.InvalidFileException) as exc:
-            err = f"Managed MDM plist exists at {managed_plist} but could not be read: {exc}"
-            parse_errors.append(err)
-            notes.append(err)
+            parse_errors.append(
+                f"Managed MDM plist exists at {managed_plist} but could not be read: {exc}"
+            )
 
     expanded_dir = config_dir.expanduser()
     if not expanded_dir.exists():
@@ -261,19 +303,27 @@ def inspect_claude_desktop_3p(
             if isinstance(meta, dict):
                 candidate = meta.get("activeConfigId") or meta.get("activeId") or meta.get("active")
                 if isinstance(candidate, str) and candidate.strip():
-                    active_id = candidate.strip()
+                    cleaned_id = candidate.strip()
+                    if _is_safe_profile_id(cleaned_id):
+                        active_id = cleaned_id
+                    else:
+                        parse_errors.append(
+                            f"Invalid active profile id {cleaned_id!r} in {meta_path.name}"
+                        )
         except (OSError, json.JSONDecodeError) as exc:
-            err = f"Could not parse {meta_path.name}: {exc}"
-            parse_errors.append(err)
-            notes.append(err)
+            parse_errors.append(f"Could not parse {meta_path.name}: {exc}")
 
     profile_path: Path | None = None
-    if active_id:
+    if active_id is not None:
         candidate_path = expanded_dir / f"{active_id}.json"
         if candidate_path.exists():
             profile_path = candidate_path
+        else:
+            parse_errors.append(
+                f"Active 3P profile '{active_id}.json' in {meta_path.name} was not found."
+            )
 
-    if profile_path is None:
+    if profile_path is None and active_id is None:
         json_files = sorted(p for p in expanded_dir.glob("*.json") if p.name != "_meta.json")
         if json_files:
             profile_path = json_files[0]
@@ -294,9 +344,7 @@ def inspect_claude_desktop_3p(
             if isinstance(raw_checks, bool):
                 server_checks = raw_checks
         except (OSError, json.JSONDecodeError) as exc:
-            err = f"Could not read 3P profile {profile_path.name}: {exc}"
-            parse_errors.append(err)
-            notes.append(err)
+            parse_errors.append(f"Could not read 3P profile {profile_path.name}: {exc}")
 
     return ClaudeDesktop3pReport(
         config_dir=expanded_dir,

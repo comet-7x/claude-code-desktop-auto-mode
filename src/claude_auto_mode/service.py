@@ -27,6 +27,7 @@ from claude_auto_mode.constants import (
     DEFAULT_PROXY_PORT,
     LAUNCH_AGENT_LABEL,
 )
+from claude_auto_mode.probe import assess_litellm_runtime
 
 _SECRET_PATTERNS = [
     re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE),
@@ -45,7 +46,19 @@ class LaunchAgentStatus:
     pid: int | None
     stdout_log: Path
     stderr_log: Path
-    raw_status: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchAgentSpec:
+    """Validated LaunchAgent specification shared by preview and install."""
+
+    engine: EngineType
+    config_path: Path
+    host: str
+    port: int
+    loopback_only: bool
+    program_arguments: list[str]
+    plist_bytes: bytes
 
 
 def resolve_engine_command(
@@ -63,7 +76,7 @@ def resolve_engine_command(
         if executable is None:
             raise FileNotFoundError(
                 "Could not find 'litellm' on PATH. Install it with: "
-                'uv tool install "litellm[proxy]>=1.108.0"'
+                'uv tool install "litellm[proxy,extra-proxy]>=1.108.0"'
             )
         return [
             executable,
@@ -75,7 +88,6 @@ def resolve_engine_command(
             str(port),
         ]
 
-    # Built-in pure-Python Safeguard Sidecar
     return [
         sys.executable,
         "-m",
@@ -96,7 +108,6 @@ def build_launch_agent_plist(
     label: str = LAUNCH_AGENT_LABEL,
     logs_dir: Path = DEFAULT_LOGS_DIR,
     loopback_only: bool = True,
-    extra_env: dict[str, str] | None = None,
 ) -> bytes:
     """Render a macOS launchd plist XML payload."""
     expanded_logs = logs_dir.expanduser()
@@ -115,8 +126,6 @@ def build_launch_agent_plist(
     if loopback_only:
         for var in PROXY_ENV_VARS:
             env_vars[var] = ""
-    if extra_env:
-        env_vars.update(extra_env)
 
     plist_obj: dict[str, Any] = {
         "Label": label,
@@ -128,6 +137,54 @@ def build_launch_agent_plist(
         "EnvironmentVariables": env_vars,
     }
     return plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def prepare_launch_agent_spec(
+    *,
+    engine: EngineType,
+    config_path: Path,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PROXY_PORT,
+    logs_dir: Path = DEFAULT_LOGS_DIR,
+    allow_missing_litellm_bin: bool = False,
+) -> LaunchAgentSpec:
+    """Validate config and build a complete LaunchAgentSpec for install or print-plist."""
+    expanded_cfg = config_path.expanduser()
+    raw = load_yaml_file(expanded_cfg)
+    issues = validate_engine_config(engine, raw, host_override=host, port_override=port)
+    errors = [issue for issue in issues if issue.severity == "error"]
+    if errors:
+        joined = "; ".join(f"{e.code}: {e.message}" for e in errors)
+        raise ValueError(f"Invalid config for LaunchAgent: {joined}")
+
+    loopback_only = engine_config_targets_loopback_only(engine, raw)
+    litellm_bin: str | None = None
+    if engine == "litellm":
+        litellm_bin = shutil.which("litellm")
+        if litellm_bin is None and allow_missing_litellm_bin:
+            litellm_bin = "litellm"
+
+    cmd = resolve_engine_command(
+        engine=engine,
+        config_path=expanded_cfg,
+        host=host,
+        port=port,
+        litellm_bin=litellm_bin,
+    )
+    plist_bytes = build_launch_agent_plist(
+        program_arguments=cmd,
+        logs_dir=logs_dir,
+        loopback_only=loopback_only,
+    )
+    return LaunchAgentSpec(
+        engine=engine,
+        config_path=expanded_cfg,
+        host=host,
+        port=port,
+        loopback_only=loopback_only,
+        program_arguments=cmd,
+        plist_bytes=plist_bytes,
+    )
 
 
 def launch_agent_plist_path(
@@ -164,31 +221,41 @@ def install_launch_agent(
     logs_dir: Path = DEFAULT_LOGS_DIR,
     load_now: bool = True,
 ) -> Path:
-    """Validate config, write the LaunchAgent plist, and optionally bootstrap it into launchd."""
+    """Validate config/runtime, write plist atomically, and rollback if launchctl fails."""
     if sys.platform != "darwin":
         raise RuntimeError("macOS LaunchAgent management is only supported on Darwin/macOS.")
 
-    expanded_cfg = config_path.expanduser()
-    raw = load_yaml_file(expanded_cfg)
-    issues = validate_engine_config(engine, raw, host_override=host, port_override=port)
-    errors = [issue for issue in issues if issue.severity == "error"]
-    if errors:
-        joined = "; ".join(f"{e.code}: {e.message}" for e in errors)
-        raise ValueError(f"Refusing to install LaunchAgent with invalid config: {joined}")
+    spec = prepare_launch_agent_spec(
+        engine=engine,
+        config_path=config_path,
+        host=host,
+        port=port,
+        logs_dir=logs_dir,
+        allow_missing_litellm_bin=False,
+    )
 
-    loopback_only = engine_config_targets_loopback_only(engine, raw)
-    cmd = resolve_engine_command(engine=engine, config_path=expanded_cfg, host=host, port=port)
+    if engine == "litellm" and load_now:
+        rt = assess_litellm_runtime(spec.program_arguments[0])
+        if not rt.status.meets_minimum:
+            raise RuntimeError(
+                rt.status.error
+                or f"litellm {rt.status.version_text} is below minimum required version 1.107.0."
+            )
+        if rt.a2a_ok is False:
+            raise RuntimeError(
+                f"LiteLLM {rt.status.version_text} failed card_resolver check (missing a2a-sdk "
+                "from litellm[extra-proxy]). Run: "
+                'uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"'
+            )
+
     expanded_logs = logs_dir.expanduser()
     expanded_logs.mkdir(parents=True, exist_ok=True)
 
-    plist_bytes = build_launch_agent_plist(
-        program_arguments=cmd,
-        logs_dir=expanded_logs,
-        loopback_only=loopback_only,
-    )
     plist_file = launch_agent_plist_path(agents_dir=agents_dir)
     plist_file.parent.mkdir(parents=True, exist_ok=True)
-    plist_file.write_bytes(plist_bytes)
+    previous_bytes = plist_file.read_bytes() if plist_file.exists() else None
+
+    plist_file.write_bytes(spec.plist_bytes)
     plist_file.chmod(0o644)
 
     if load_now:
@@ -196,6 +263,13 @@ def install_launch_agent(
         _run_launchctl(["bootout", f"{domain}/{LAUNCH_AGENT_LABEL}"])
         proc = _run_launchctl(["bootstrap", domain, str(plist_file)])
         if proc.returncode != 0:
+            # Roll back plist and attempt to restore the previously active LaunchAgent.
+            if previous_bytes is not None:
+                plist_file.write_bytes(previous_bytes)
+                plist_file.chmod(0o644)
+                _run_launchctl(["bootstrap", domain, str(plist_file)])
+            else:
+                plist_file.unlink(missing_ok=True)
             raise RuntimeError(
                 f"launchctl bootstrap failed ({proc.returncode}): {proc.stderr.strip()}"
             )
@@ -237,7 +311,6 @@ def get_launch_agent_status(
             pid=None,
             stdout_log=stdout_log,
             stderr_log=stderr_log,
-            raw_status="launchctl unavailable on this platform",
         )
 
     proc = _run_launchctl(["print", f"{_gui_domain()}/{LAUNCH_AGENT_LABEL}"])
@@ -254,7 +327,6 @@ def get_launch_agent_status(
         pid=pid,
         stdout_log=stdout_log,
         stderr_log=stderr_log,
-        raw_status=proc.stdout if loaded else proc.stderr.strip(),
     )
 
 
