@@ -142,7 +142,6 @@ ignore = [
   "TRY003",
   "PLR0913",  # pytest fixtures can push helper signatures over the limit
 ]
-"src/claude_auto_mode/constants.py" = ["S105"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
