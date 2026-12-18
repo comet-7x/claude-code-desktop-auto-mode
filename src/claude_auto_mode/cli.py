@@ -6,10 +6,12 @@ import asyncio
 import json
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
 import typer
+import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -53,6 +55,7 @@ from claude_auto_mode.constants import (
     DEFAULT_SIDECAR_CONFIG_PATH,
 )
 from claude_auto_mode.probe import (
+    LiteLLMRuntimeReport,
     ModelDiscoveryResult,
     SafeguardProbeResult,
     assess_litellm_runtime,
@@ -68,6 +71,9 @@ from claude_auto_mode.service import (
     read_recent_logs,
     uninstall_launch_agent,
 )
+
+_HTTP_OK = 200
+_MAX_DISCOVERED_PREVIEW = 8
 
 app = typer.Typer(
     name="claude-auto-mode",
@@ -226,6 +232,121 @@ def _extract_proxy_defaults(
     return _extract_proxy_defaults_from_raw(engine, raw, config_label=config_path, strict=strict)
 
 
+@dataclass(frozen=True, slots=True)
+class _InitOptions:
+    engine: EngineType
+    base_no_v1: str
+    magpie_key: str | None
+    upstream_model: str | None
+    classifier_model: str | None
+    coding_name: str
+    master_key: str | None
+    yes: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedInitInputs:
+    upstream_model: str
+    classifier_model: str
+    coding_name: str
+    magpie_key: str
+    master_key: str
+
+
+def _discover_magpie_models(base_no_v1: str, magpie_key: str | None, *, yes: bool) -> list[str]:
+    safe_base = sanitize_url_for_display(base_no_v1)
+    discovery = asyncio.run(discover_gateway_models(base_no_v1, api_key=magpie_key))
+    if discovery.reachable and discovery.models:
+        discovered = discovery.models
+        preview = ", ".join(discovered[:_MAX_DISCOVERED_PREVIEW])
+        suffix = " ..." if len(discovered) > _MAX_DISCOVERED_PREVIEW else ""
+        console.print(
+            f"[green]Discovered {len(discovered)} model(s) from Magpie ({safe_base}):[/green] "
+            f"{preview}{suffix}"
+        )
+        return discovered
+    if not yes:
+        console.print(
+            f"[yellow]Could not query models from {safe_base} "
+            f"({discovery.error or 'unreachable'}). Proceeding with manual input.[/yellow]"
+        )
+    return []
+
+
+def _resolve_init_inputs(opts: _InitOptions, discovered: list[str]) -> _ResolvedInitInputs:
+    default_upstream = opts.upstream_model or (discovered[0] if discovered else "gpt-5")
+    if opts.yes:
+        resolved_upstream = default_upstream
+        resolved_classifier = opts.classifier_model or resolved_upstream
+        resolved_coding = opts.coding_name
+        resolved_key = opts.magpie_key or os.environ.get("MAGPIE_API_KEY", "magpie-local-key")
+    else:
+        resolved_upstream = str(
+            typer.prompt("Magpie upstream coding model ID", default=default_upstream)
+        )
+        resolved_classifier = str(
+            typer.prompt(
+                "Magpie safeguard classifier model ID (fast model recommended)",
+                default=opts.classifier_model or resolved_upstream,
+            )
+        )
+        resolved_coding = (
+            str(typer.prompt("Exposed LiteLLM model_name", default=opts.coding_name))
+            if opts.engine == "litellm"
+            else opts.coding_name
+        )
+        resolved_key = (
+            str(typer.prompt("Magpie API key", default="magpie-local-key", hide_input=True))
+            if opts.magpie_key is None
+            else opts.magpie_key
+        )
+
+    prefix = "sk-local-litellm" if opts.engine == "litellm" else "sk-local-sidecar"
+    resolved_master_key = opts.master_key or generate_master_key(prefix)
+    return _ResolvedInitInputs(
+        upstream_model=resolved_upstream,
+        classifier_model=resolved_classifier,
+        coding_name=resolved_coding,
+        magpie_key=resolved_key,
+        master_key=resolved_master_key,
+    )
+
+
+def _build_init_payload(
+    engine: EngineType, base_no_v1: str, inputs: _ResolvedInitInputs
+) -> tuple[dict[str, object], list[ValidationIssue]]:
+    openai_base = f"{base_no_v1}/v1"
+    if engine == "litellm":
+        same_model = strip_provider_prefix(inputs.classifier_model) == strip_provider_prefix(
+            inputs.upstream_model
+        )
+        payload = build_litellm_config(
+            coding_model_name=inputs.coding_name,
+            upstream_coding_model_id=inputs.upstream_model,
+            magpie_openai_base_url=openai_base,
+            magpie_api_key=inputs.magpie_key,
+            master_key=inputs.master_key,
+            classifier_model_name=inputs.coding_name if same_model else "safeguard-classifier",
+            upstream_classifier_model_id=inputs.classifier_model,
+        )
+        return payload, validate_litellm_config(payload)
+
+    sidecar_cfg = SidecarConfig(
+        host=DEFAULT_HOST,
+        port=DEFAULT_PROXY_PORT,
+        master_key=inputs.master_key,
+        upstream_base_url=base_no_v1,
+        upstream_api_key=inputs.magpie_key,
+        classifier_base_url=openai_base,
+        classifier_api_key=inputs.magpie_key,
+        classifier_model=strip_provider_prefix(inputs.classifier_model),
+        model_aliases={inputs.coding_name: strip_provider_prefix(inputs.upstream_model)}
+        if inputs.coding_name != inputs.upstream_model
+        else {},
+    )
+    return sidecar_cfg.to_dict(), validate_sidecar_config(sidecar_cfg)
+
+
 @app.command()
 def init(
     engine: Annotated[
@@ -273,86 +394,20 @@ def init(
         for issue in url_issues:
             err_console.print(f"[red][ERROR] {issue.code}: {issue.message}[/red]")
         raise typer.Exit(code=1)
-    openai_base = f"{base_no_v1}/v1"
-    safe_base = sanitize_url_for_display(base_no_v1)
 
-    discovered: list[str] = []
-    discovery = asyncio.run(discover_gateway_models(base_no_v1, api_key=magpie_key))
-    if discovery.reachable and discovery.models:
-        discovered = discovery.models
-        console.print(
-            f"[green]Discovered {len(discovered)} model(s) from Magpie ({safe_base}):[/green] "
-            + ", ".join(discovered[:8])
-            + (" ..." if len(discovered) > 8 else "")
-        )
-    elif not yes:
-        console.print(
-            f"[yellow]Could not query models from {safe_base} "
-            f"({discovery.error or 'unreachable'}). Proceeding with manual input.[/yellow]"
-        )
-
-    default_upstream = upstream_model or (discovered[0] if discovered else "gpt-5")
-    if not yes:
-        resolved_upstream = str(
-            typer.prompt("Magpie upstream coding model ID", default=default_upstream)
-        )
-        resolved_classifier = str(
-            typer.prompt(
-                "Magpie safeguard classifier model ID (fast model recommended)",
-                default=classifier_model or resolved_upstream,
-            )
-        )
-        if engine == "litellm":
-            coding_name = str(typer.prompt("Exposed LiteLLM model_name", default=coding_name))
-        if magpie_key is None:
-            resolved_magpie_key = str(
-                typer.prompt(
-                    "Magpie API key",
-                    default="magpie-local-key",
-                    hide_input=True,
-                )
-            )
-        else:
-            resolved_magpie_key = magpie_key
-    else:
-        resolved_upstream = default_upstream
-        resolved_classifier = classifier_model or resolved_upstream
-        resolved_magpie_key = magpie_key or os.environ.get("MAGPIE_API_KEY", "magpie-local-key")
-
-    resolved_master_key = master_key or generate_master_key(
-        "sk-local-litellm" if engine == "litellm" else "sk-local-sidecar"
+    opts = _InitOptions(
+        engine=engine,
+        base_no_v1=base_no_v1,
+        magpie_key=magpie_key,
+        upstream_model=upstream_model,
+        classifier_model=classifier_model,
+        coding_name=coding_name,
+        master_key=master_key,
+        yes=yes,
     )
-
-    if engine == "litellm":
-        same_model = strip_provider_prefix(resolved_classifier) == strip_provider_prefix(
-            resolved_upstream
-        )
-        payload = build_litellm_config(
-            coding_model_name=coding_name,
-            upstream_coding_model_id=resolved_upstream,
-            magpie_openai_base_url=openai_base,
-            magpie_api_key=resolved_magpie_key,
-            master_key=resolved_master_key,
-            classifier_model_name=coding_name if same_model else "safeguard-classifier",
-            upstream_classifier_model_id=resolved_classifier,
-        )
-        issues = validate_litellm_config(payload)
-    else:
-        sidecar_cfg = SidecarConfig(
-            host=DEFAULT_HOST,
-            port=DEFAULT_PROXY_PORT,
-            master_key=resolved_master_key,
-            upstream_base_url=base_no_v1,
-            upstream_api_key=resolved_magpie_key,
-            classifier_base_url=openai_base,
-            classifier_api_key=resolved_magpie_key,
-            classifier_model=strip_provider_prefix(resolved_classifier),
-            model_aliases={coding_name: strip_provider_prefix(resolved_upstream)}
-            if coding_name != resolved_upstream
-            else {},
-        )
-        payload = sidecar_cfg.to_dict()
-        issues = validate_sidecar_config(sidecar_cfg)
+    discovered = _discover_magpie_models(base_no_v1, magpie_key, yes=yes)
+    inputs = _resolve_init_inputs(opts, discovered)
+    payload, issues = _build_init_payload(engine, base_no_v1, inputs)
 
     errors = [issue for issue in issues if issue.severity == "error"]
     if errors:
@@ -363,7 +418,7 @@ def init(
     written = write_yaml_file(dest, payload)
     console.print(f"\n[bold green]Config written:[/bold green] {written} (mode 0600)")
     console.print(f"[bold]Engine:[/bold] {engine}")
-    console.print(f"[bold]Local master_key:[/bold] {resolved_master_key}")
+    console.print(f"[bold]Local master_key:[/bold] {inputs.master_key}")
     console.print(
         "[dim]Save this master_key into Claude Desktop -> Configure Third-Party Inference.[/dim]"
     )
@@ -383,7 +438,7 @@ def init(
             f"   Gateway URL: [cyan]{DEFAULT_PROXY_URL}[/cyan]\n"
             f"   Server-side Auto mode checks: [green]true[/green]\n"
             f"3. Run diagnostics: [cyan]cam doctor --engine {engine}[/cyan]\n"
-            f"4. Verify safeguard_results: [cyan]cam verify --model {coding_name}[/cyan]",
+            f"4. Verify safeguard_results: [cyan]cam verify --model {inputs.coding_name}[/cyan]",
             title="Next Steps",
         )
     )
@@ -428,6 +483,74 @@ def validate(
         )
     if has_error:
         raise typer.Exit(code=1)
+
+
+def _preflight_litellm_runtime() -> LiteLLMRuntimeReport:
+    litellm_rt = assess_litellm_runtime()
+    status = litellm_rt.status
+    if not status.installed:
+        err_console.print(
+            "[red]litellm not found.[/red] Install with: "
+            r'[cyan]uv tool install "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan] '
+            "or use [cyan]--engine sidecar[/cyan]."
+        )
+        raise typer.Exit(code=1)
+    if not status.meets_minimum:
+        detail = (
+            status.error
+            if status.version_text is None and status.error
+            else f"litellm {status.version_text} is below minimum 1.107.0."
+        )
+        err_console.print(
+            f"[red]{detail}[/red] Upgrade with: "
+            r'[cyan]uv tool install --upgrade "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
+        )
+        raise typer.Exit(code=1)
+    if litellm_rt.a2a_ok is False:
+        err_console.print(
+            f"[red]LiteLLM {status.version_text} crashed during card_resolver import "
+            r"(missing a2a-sdk from litellm\[extra-proxy]).[/red]"
+            "\n"
+            r'Fix with: [cyan]uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
+            "\nOr run immediately without LiteLLM: [cyan]cam start --engine sidecar[/cyan]"
+        )
+        raise typer.Exit(code=1)
+    if litellm_rt.a2a_ok is None:
+        console.print(
+            "[yellow][WARN] Unable to confirm litellm a2a-sdk runtime support; "
+            "proceeding with startup.[/yellow]"
+        )
+    return litellm_rt
+
+
+def _prepare_litellm_subprocess_env(
+    raw: dict[str, object], litellm_rt: LiteLLMRuntimeReport
+) -> dict[str, str] | None:
+    loopback_only = engine_config_targets_loopback_only("litellm", raw)
+    proxy_vars = detect_proxy_env_vars()
+    if loopback_only:
+        if proxy_vars:
+            console.print(
+                "[yellow]Loopback-only LiteLLM targets detected; stripping proxy env vars for "
+                f"subprocess ({', '.join(proxy_vars)}).[/yellow]"
+            )
+        return build_clean_subprocess_env()
+
+    if proxy_vars and has_socks_proxy_env():
+        if litellm_rt.socksio_ok is False:
+            console.print(
+                "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
+                f"({', '.join(proxy_vars)}) and socksio is missing in litellm; if startup fails, "
+                "run: uv tool install --force --with socksio "
+                r'"litellm\[proxy,extra-proxy]>=1.108.0"[/yellow]'
+            )
+        elif litellm_rt.socksio_ok is None:
+            console.print(
+                "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
+                f"({', '.join(proxy_vars)}); unable to confirm socksio availability in "
+                "litellm.[/yellow]"
+            )
+    return None
 
 
 @app.command()
@@ -481,44 +604,9 @@ def start(
         run_sidecar_server(cfg)
         return
 
-    litellm_rt = assess_litellm_runtime()
-    status = litellm_rt.status
-    if not status.installed:
-        err_console.print(
-            "[red]litellm not found.[/red] Install with: "
-            r'[cyan]uv tool install "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan] '
-            "or use [cyan]--engine sidecar[/cyan]."
-        )
-        raise typer.Exit(code=1)
-    if not status.meets_minimum:
-        detail = (
-            status.error
-            if status.version_text is None and status.error
-            else f"litellm {status.version_text} is below minimum 1.107.0."
-        )
-        err_console.print(
-            f"[red]{detail}[/red] Upgrade with: "
-            r'[cyan]uv tool install --upgrade "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
-        )
-        raise typer.Exit(code=1)
-
-    if litellm_rt.a2a_ok is False:
-        err_console.print(
-            f"[red]LiteLLM {status.version_text} crashed during card_resolver import "
-            r"(missing a2a-sdk from litellm\[extra-proxy]).[/red]"
-            "\n"
-            r'Fix with: [cyan]uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"[/cyan]'
-            "\nOr run immediately without LiteLLM: [cyan]cam start --engine sidecar[/cyan]"
-        )
-        raise typer.Exit(code=1)
-    if litellm_rt.a2a_ok is None:
-        console.print(
-            "[yellow][WARN] Unable to confirm litellm a2a-sdk runtime support; "
-            "proceeding with startup.[/yellow]"
-        )
-
+    litellm_rt = _preflight_litellm_runtime()
     cmd = [
-        status.executable_path or "litellm",
+        litellm_rt.status.executable_path or "litellm",
         "--config",
         str(target),
         "--host",
@@ -526,33 +614,10 @@ def start(
         "--port",
         str(port),
     ]
-    loopback_only = engine_config_targets_loopback_only("litellm", raw)
-    proxy_vars = detect_proxy_env_vars()
-    sub_env: dict[str, str] | None = None
-    if loopback_only:
-        if proxy_vars:
-            console.print(
-                "[yellow]Loopback-only LiteLLM targets detected; stripping proxy env vars for "
-                f"subprocess ({', '.join(proxy_vars)}).[/yellow]"
-            )
-        sub_env = build_clean_subprocess_env()
-    elif proxy_vars and has_socks_proxy_env():
-        if litellm_rt.socksio_ok is False:
-            console.print(
-                "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
-                f"({', '.join(proxy_vars)}) and socksio is missing in litellm; if startup fails, "
-                "run: uv tool install --force --with socksio "
-                r'"litellm\[proxy,extra-proxy]>=1.108.0"[/yellow]'
-            )
-        elif litellm_rt.socksio_ok is None:
-            console.print(
-                "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
-                f"({', '.join(proxy_vars)}); unable to confirm socksio availability in "
-                "litellm.[/yellow]"
-            )
-
+    sub_env = _prepare_litellm_subprocess_env(raw, litellm_rt)
     console.print(
-        f"[green]Starting LiteLLM Proxy {status.version_text}[/green] on http://{host}:{port}"
+        f"[green]Starting LiteLLM Proxy {litellm_rt.status.version_text}[/green] "
+        f"on http://{host}:{port}"
     )
     proc = subprocess.run(cmd, env=sub_env, check=False)  # noqa: S603
     raise typer.Exit(code=proc.returncode)
@@ -597,6 +662,314 @@ def serve_sidecar(
     run_sidecar_server(cfg)
 
 
+def _doctor_litellm_section(
+    table: Table, chosen_engine: EngineType, litellm_rt: LiteLLMRuntimeReport
+) -> bool:
+    info = litellm_rt.status
+    if chosen_engine != "litellm":
+        note = (
+            f"Installed ({info.version_text}), not required in sidecar mode"
+            if info.installed
+            else "Not installed (not required in sidecar mode)"
+        )
+        table.add_row("LiteLLM CLI", "[cyan]INFO[/cyan]", note)
+        return False
+
+    if not info.installed:
+        table.add_row(
+            "LiteLLM CLI", "[red]MISSING[/red]", r"Install litellm\[proxy,extra-proxy]>=1.108.0"
+        )
+        return True
+    if not info.meets_minimum:
+        msg = (
+            info.error
+            if info.version_text is None and info.error
+            else f"{info.version_text} (< 1.107.0 required)"
+        )
+        label = "[red]VERSION ERROR[/red]" if info.version_text is None else "[red]TOO OLD[/red]"
+        table.add_row("LiteLLM Version", label, msg)
+        return True
+    if litellm_rt.a2a_ok is False:
+        table.add_row(
+            "LiteLLM Runtime",
+            "[red]MISSING EXTRA[/red]",
+            f"{info.version_text} missing a2a-sdk (card_resolver TypeError). "
+            r'Fix: uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"',
+        )
+        return True
+    if litellm_rt.a2a_ok is None:
+        table.add_row(
+            "LiteLLM Runtime",
+            "[yellow]WARN[/yellow]",
+            f"{info.version_text} installed, unable to confirm a2a-sdk runtime",
+        )
+        return False
+    if not info.meets_recommended:
+        table.add_row(
+            "LiteLLM Version",
+            "[yellow]WARN[/yellow]",
+            f"{info.version_text} (1.108.0 LTS recommended)",
+        )
+        return False
+    table.add_row(
+        "LiteLLM Version", "[green]OK[/green]", f"{info.version_text} ({info.executable_path})"
+    )
+    return False
+
+
+def _doctor_config_section(
+    table: Table, chosen_engine: EngineType, target: Path
+) -> tuple[bool, str | None, bool | None]:
+    if not target.exists():
+        table.add_row("Gateway Config", "[red]MISSING[/red]", f"{target} does not exist")
+        return True, None, None
+    try:
+        raw_cfg, issues = _load_and_validate(chosen_engine, target)
+        loopback_only = engine_config_targets_loopback_only(chosen_engine, raw_cfg)
+        master_key, _ = _extract_proxy_defaults_from_raw(
+            chosen_engine, raw_cfg, config_label=target
+        )
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+        table.add_row("Gateway Config", "[red]ERROR[/red]", str(exc))
+        return True, None, None
+
+    errors = [i for i in issues if i.severity == "error"]
+    warns = [i for i in issues if i.severity == "warning"]
+    if errors:
+        combined = [f"{e.code}: {e.message}" for e in errors]
+        combined.extend(f"[WARN] {w.code}: {w.message}" for w in warns)
+        table.add_row("Gateway Config", "[red]ERROR[/red]", "; ".join(combined))
+        return True, master_key, loopback_only
+    if warns:
+        table.add_row(
+            "Gateway Config",
+            "[yellow]WARN[/yellow]",
+            "; ".join(f"{w.code}: {w.message}" for w in warns),
+        )
+        return False, master_key, loopback_only
+    table.add_row(
+        "Gateway Config",
+        "[green]OK[/green]",
+        f"{target} (master_key: {mask_secret(master_key)})",
+    )
+    return False, master_key, loopback_only
+
+
+def _doctor_proxy_env_section(
+    table: Table,
+    chosen_engine: EngineType,
+    litellm_rt: LiteLLMRuntimeReport,
+    *,
+    loopback_only: bool | None,
+) -> bool:
+    proxy_vars = detect_proxy_env_vars()
+    if not proxy_vars:
+        table.add_row("Proxy Environment", "[green]OK[/green]", "No proxy env vars detected")
+        return False
+
+    var_names = ", ".join(proxy_vars)
+    if loopback_only is None:
+        table.add_row(
+            "Proxy Environment",
+            "[yellow]UNKNOWN[/yellow]",
+            f"PROXY_ENVIRONMENT: detected ({var_names}); "
+            "cannot confirm loopback-only targets until config is valid",
+        )
+        return False
+    if loopback_only:
+        table.add_row(
+            "Proxy Environment",
+            "[green]AUTO-ISOLATED[/green]",
+            f"PROXY_ENVIRONMENT: detected ({var_names}); "
+            "auto-bypassed for loopback targets (no action needed)",
+        )
+        return False
+
+    _, unreachable_vars = check_configured_proxy_reachability()
+    if unreachable_vars:
+        table.add_row(
+            "Proxy Environment",
+            "[yellow]ACTION NEEDED[/yellow]",
+            f"PROXY_ENVIRONMENT: unreachable proxy ({', '.join(unreachable_vars)}) "
+            "for non-loopback targets",
+        )
+        return True
+    if chosen_engine == "litellm" and has_socks_proxy_env():
+        if litellm_rt.socksio_ok is False:
+            table.add_row(
+                "Proxy Environment",
+                "[yellow]ACTION NEEDED[/yellow]",
+                f"PROXY_ENVIRONMENT: SOCKS env ({var_names}) active and litellm lacks "
+                "socksio; run: uv tool install --force --with socksio "
+                r'"litellm\[proxy,extra-proxy]>=1.108.0"',
+            )
+            return True
+        if litellm_rt.socksio_ok is None:
+            table.add_row(
+                "Proxy Environment",
+                "[yellow]WARN[/yellow]",
+                f"PROXY_ENVIRONMENT: SOCKS env ({var_names}) active; "
+                "unable to confirm socksio availability in litellm",
+            )
+            return False
+        table.add_row(
+            "Proxy Environment",
+            "[green]OK[/green]",
+            f"PROXY_ENVIRONMENT: proxy ({var_names}) reachable and socksio ready",
+        )
+        return False
+
+    table.add_row(
+        "Proxy Environment",
+        "[green]OK[/green]",
+        f"PROXY_ENVIRONMENT: proxy ({var_names}) reachable for non-loopback targets",
+    )
+    return False
+
+
+def _doctor_endpoints_section(
+    table: Table, magpie_url: str, proxy_url: str, master_key: str | None
+) -> bool:
+    async def _probe_endpoints() -> tuple[ModelDiscoveryResult, ModelDiscoveryResult]:
+        return await discover_gateway_models(magpie_url), await discover_gateway_models(
+            proxy_url, api_key=master_key
+        )
+
+    safe_magpie_url = sanitize_url_for_display(magpie_url)
+    safe_proxy_url = sanitize_url_for_display(proxy_url)
+    magpie_res, proxy_res = asyncio.run(_probe_endpoints())
+    failed = False
+
+    if magpie_res.reachable and magpie_res.status_code == _HTTP_OK:
+        table.add_row(
+            "Magpie Upstream",
+            "[green]OK[/green]",
+            f"{safe_magpie_url} ({len(magpie_res.models)} models)",
+        )
+    elif magpie_res.reachable:
+        table.add_row(
+            "Magpie Upstream",
+            "[yellow]WARN[/yellow]",
+            f"{safe_magpie_url} returned HTTP {magpie_res.status_code} (auth key may be required)",
+        )
+    else:
+        failed = True
+        table.add_row(
+            "Magpie Upstream",
+            "[red]DOWN[/red]",
+            f"{safe_magpie_url} unreachable ({magpie_res.error})",
+        )
+
+    if proxy_res.reachable and proxy_res.status_code == _HTTP_OK:
+        table.add_row(
+            "Local Proxy", "[green]OK[/green]", f"{safe_proxy_url} ({len(proxy_res.models)} models)"
+        )
+    elif proxy_res.reachable:
+        table.add_row(
+            "Local Proxy",
+            "[yellow]WARN[/yellow]",
+            f"{safe_proxy_url} returned HTTP {proxy_res.status_code}",
+        )
+    else:
+        table.add_row(
+            "Local Proxy",
+            "[yellow]STOPPED[/yellow]",
+            f"{safe_proxy_url} not listening ({proxy_res.error})",
+        )
+    return failed
+
+
+def _doctor_claude_settings_section(table: Table) -> bool:
+    settings_report = inspect_claude_code_settings()
+    if settings_report.error:
+        table.add_row("Claude settings.json", "[red]ACTION NEEDED[/red]", settings_report.error)
+        return True
+    if settings_report.disables_server_checks:
+        table.add_row(
+            "Claude settings.json",
+            "[red]DISABLED[/red]",
+            f"CLAUDE_CODE_AUTO_MODE_SERVER={settings_report.server_check_override!r} in "
+            f"{settings_report.path} (triggers {BUILTIN_CLASSIFIER_DEPRECATION_DATE} warning). "
+            "Run: cam claude-config --fix-settings remove",
+        )
+        return True
+    if settings_report.exists:
+        table.add_row(
+            "Claude settings.json",
+            "[green]OK[/green]",
+            f"No server-check disable override in {settings_report.path}",
+        )
+        return False
+    table.add_row(
+        "Claude settings.json",
+        "[green]OK[/green]",
+        f"{settings_report.path} absent (default server-side checks)",
+    )
+    return False
+
+
+def _doctor_desktop_3p_section(table: Table, proxy_url: str) -> bool:
+    desktop_report = inspect_claude_desktop_3p()
+    safe_proxy_url = sanitize_url_for_display(proxy_url)
+    if not desktop_report.exists:
+        if desktop_report.parse_errors or desktop_report.managed_server_checks is False:
+            problems = [*desktop_report.parse_errors]
+            if desktop_report.managed_server_checks is False:
+                problems.append("MDM plist sets inferenceGatewayAutoModeServerChecks=false")
+            table.add_row("Claude Desktop 3P", "[red]ACTION NEEDED[/red]", "; ".join(problems))
+            return True
+        table.add_row(
+            "Claude Desktop 3P",
+            "[yellow]ACTION NEEDED[/yellow]",
+            f"{desktop_report.config_dir} not found; cannot confirm Gateway URL {safe_proxy_url}",
+        )
+        return False
+
+    issues_3p: list[str] = [*desktop_report.parse_errors]
+    url_ok, url_reason = assess_desktop_gateway_url(
+        desktop_report.gateway_url, expected_proxy_url=proxy_url
+    )
+    if not url_ok and url_reason:
+        issues_3p.append(url_reason)
+    if desktop_report.server_checks_enabled is False:
+        issues_3p.append("inferenceGatewayAutoModeServerChecks=false")
+    if desktop_report.managed_server_checks is False:
+        issues_3p.append("MDM plist sets inferenceGatewayAutoModeServerChecks=false")
+    if issues_3p:
+        table.add_row("Claude Desktop 3P", "[red]ACTION NEEDED[/red]", "; ".join(issues_3p))
+        return True
+
+    checks_label = (
+        str(desktop_report.server_checks_enabled)
+        if desktop_report.server_checks_enabled is not None
+        else "enabled (default)"
+    )
+    table.add_row(
+        "Claude Desktop 3P",
+        "[green]OK[/green]",
+        f"url={desktop_report.gateway_url}, serverChecks={checks_label}",
+    )
+    return False
+
+
+def _doctor_launch_agent_section(table: Table) -> None:
+    svc = get_launch_agent_status()
+    if svc.installed and svc.loaded:
+        table.add_row(
+            "LaunchAgent", "[green]RUNNING[/green]", f"PID={svc.pid} ({svc.plist_path.name})"
+        )
+    elif svc.installed:
+        table.add_row(
+            "LaunchAgent", "[yellow]INSTALLED[/yellow]", f"Not currently loaded ({svc.plist_path})"
+        )
+    else:
+        table.add_row(
+            "LaunchAgent",
+            "[cyan]INFO[/cyan]",
+            "Not installed (run `cam service install` to auto-start)",
+        )
+
+
 @app.command()
 def doctor(
     engine: Annotated[
@@ -623,303 +996,28 @@ def doctor(
     table.add_column("Status")
     table.add_column("Details")
 
-    has_failures = False
-
-    # 1. LiteLLM check
     litellm_rt = assess_litellm_runtime()
-    litellm_info = litellm_rt.status
-    if chosen_engine == "litellm":
-        if not litellm_info.installed:
-            has_failures = True
-            table.add_row(
-                "LiteLLM CLI",
-                "[red]MISSING[/red]",
-                r"Install litellm\[proxy,extra-proxy]>=1.108.0",
-            )
-        elif not litellm_info.meets_minimum:
-            has_failures = True
-            msg = (
-                litellm_info.error
-                if litellm_info.version_text is None and litellm_info.error
-                else f"{litellm_info.version_text} (< 1.107.0 required)"
-            )
-            table.add_row(
-                "LiteLLM Version",
-                "[red]VERSION ERROR[/red]"
-                if litellm_info.version_text is None
-                else "[red]TOO OLD[/red]",
-                msg,
-            )
-        elif litellm_rt.a2a_ok is False:
-            has_failures = True
-            table.add_row(
-                "LiteLLM Runtime",
-                "[red]MISSING EXTRA[/red]",
-                f"{litellm_info.version_text} missing a2a-sdk (card_resolver TypeError). "
-                r'Fix: uv tool install --force "litellm\[proxy,extra-proxy]>=1.108.0"',
-            )
-        elif litellm_rt.a2a_ok is None:
-            table.add_row(
-                "LiteLLM Runtime",
-                "[yellow]WARN[/yellow]",
-                f"{litellm_info.version_text} installed, unable to confirm a2a-sdk runtime",
-            )
-        elif not litellm_info.meets_recommended:
-            table.add_row(
-                "LiteLLM Version",
-                "[yellow]WARN[/yellow]",
-                f"{litellm_info.version_text} (1.108.0 LTS recommended)",
-            )
-        else:
-            table.add_row(
-                "LiteLLM Version",
-                "[green]OK[/green]",
-                f"{litellm_info.version_text} ({litellm_info.executable_path})",
-            )
-    else:
-        note = (
-            f"Installed ({litellm_info.version_text}), not required in sidecar mode"
-            if litellm_info.installed
-            else "Not installed (not required in sidecar mode)"
-        )
-        table.add_row("LiteLLM CLI", "[cyan]INFO[/cyan]", note)
-
-    # 2. Config validation
-    master_key: str | None = None
-    loopback_only: bool | None = None
-    if not target.exists():
-        has_failures = True
-        table.add_row("Gateway Config", "[red]MISSING[/red]", f"{target} does not exist")
-    else:
-        try:
-            raw_cfg, issues = _load_and_validate(chosen_engine, target)
-            loopback_only = engine_config_targets_loopback_only(chosen_engine, raw_cfg)
-            master_key, _ = _extract_proxy_defaults_from_raw(
-                chosen_engine, raw_cfg, config_label=target
-            )
-            errors = [i for i in issues if i.severity == "error"]
-            warns = [i for i in issues if i.severity == "warning"]
-            if errors:
-                has_failures = True
-                combined = [f"{e.code}: {e.message}" for e in errors]
-                combined.extend(f"[WARN] {w.code}: {w.message}" for w in warns)
-                table.add_row("Gateway Config", "[red]ERROR[/red]", "; ".join(combined))
-            elif warns:
-                table.add_row(
-                    "Gateway Config",
-                    "[yellow]WARN[/yellow]",
-                    "; ".join(f"{w.code}: {w.message}" for w in warns),
-                )
-            else:
-                table.add_row(
-                    "Gateway Config",
-                    "[green]OK[/green]",
-                    f"{target} (master_key: {mask_secret(master_key)})",
-                )
-        except Exception as exc:
-            has_failures = True
-            table.add_row("Gateway Config", "[red]ERROR[/red]", str(exc))
-
-    # 3. Proxy environment check (print names only, never values/credentials)
-    proxy_vars = detect_proxy_env_vars()
-    if proxy_vars:
-        var_names = ", ".join(proxy_vars)
-        if loopback_only is None:
-            table.add_row(
-                "Proxy Environment",
-                "[yellow]UNKNOWN[/yellow]",
-                f"PROXY_ENVIRONMENT: detected ({var_names}); "
-                "cannot confirm loopback-only targets until config is valid",
-            )
-        elif loopback_only:
-            table.add_row(
-                "Proxy Environment",
-                "[green]AUTO-ISOLATED[/green]",
-                f"PROXY_ENVIRONMENT: detected ({var_names}); "
-                "auto-bypassed for loopback targets (no action needed)",
-            )
-        else:
-            _, unreachable_vars = check_configured_proxy_reachability()
-            if unreachable_vars:
-                has_failures = True
-                table.add_row(
-                    "Proxy Environment",
-                    "[yellow]ACTION NEEDED[/yellow]",
-                    f"PROXY_ENVIRONMENT: unreachable proxy ({', '.join(unreachable_vars)}) "
-                    "for non-loopback targets",
-                )
-            elif chosen_engine == "litellm" and has_socks_proxy_env():
-                if litellm_rt.socksio_ok is False:
-                    has_failures = True
-                    table.add_row(
-                        "Proxy Environment",
-                        "[yellow]ACTION NEEDED[/yellow]",
-                        f"PROXY_ENVIRONMENT: SOCKS env ({var_names}) active and litellm lacks "
-                        "socksio; run: uv tool install --force --with socksio "
-                        r'"litellm\[proxy,extra-proxy]>=1.108.0"',
-                    )
-                elif litellm_rt.socksio_ok is None:
-                    table.add_row(
-                        "Proxy Environment",
-                        "[yellow]WARN[/yellow]",
-                        f"PROXY_ENVIRONMENT: SOCKS env ({var_names}) active; "
-                        "unable to confirm socksio availability in litellm",
-                    )
-                else:
-                    table.add_row(
-                        "Proxy Environment",
-                        "[green]OK[/green]",
-                        f"PROXY_ENVIRONMENT: proxy ({var_names}) reachable and socksio ready",
-                    )
-            else:
-                table.add_row(
-                    "Proxy Environment",
-                    "[green]OK[/green]",
-                    f"PROXY_ENVIRONMENT: proxy ({var_names}) reachable for non-loopback targets",
-                )
-    else:
-        table.add_row("Proxy Environment", "[green]OK[/green]", "No proxy env vars detected")
-
-    # 4. Magpie & Local Proxy checks
-    async def _probe_endpoints() -> tuple[ModelDiscoveryResult, ModelDiscoveryResult]:
-        magpie_res = await discover_gateway_models(magpie_url)
-        proxy_res = await discover_gateway_models(proxy_url, api_key=master_key)
-        return magpie_res, proxy_res
-
-    safe_magpie_url = sanitize_url_for_display(magpie_url)
-    safe_proxy_url = sanitize_url_for_display(proxy_url)
-
-    magpie_res, proxy_res = asyncio.run(_probe_endpoints())
-    if magpie_res.reachable and magpie_res.status_code == 200:
-        models_count = len(magpie_res.models)
-        table.add_row(
-            "Magpie Upstream",
-            "[green]OK[/green]",
-            f"{safe_magpie_url} ({models_count} models)",
-        )
-    elif magpie_res.reachable:
-        table.add_row(
-            "Magpie Upstream",
-            "[yellow]WARN[/yellow]",
-            f"{safe_magpie_url} returned HTTP {magpie_res.status_code} (auth key may be required)",
-        )
-    else:
-        has_failures = True
-        table.add_row(
-            "Magpie Upstream",
-            "[red]DOWN[/red]",
-            f"{safe_magpie_url} unreachable ({magpie_res.error})",
-        )
-
-    if proxy_res.reachable and proxy_res.status_code == 200:
-        models_count = len(proxy_res.models)
-        table.add_row(
-            "Local Proxy", "[green]OK[/green]", f"{safe_proxy_url} ({models_count} models)"
-        )
-    elif proxy_res.reachable:
-        table.add_row(
-            "Local Proxy",
-            "[yellow]WARN[/yellow]",
-            f"{safe_proxy_url} returned HTTP {proxy_res.status_code}",
-        )
-    else:
-        table.add_row(
-            "Local Proxy",
-            "[yellow]STOPPED[/yellow]",
-            f"{safe_proxy_url} not listening ({proxy_res.error})",
-        )
-
-    # 4. Claude Code ~/.claude/settings.json
-    settings_report = inspect_claude_code_settings()
-    if settings_report.error:
-        has_failures = True
-        table.add_row("Claude settings.json", "[red]ACTION NEEDED[/red]", settings_report.error)
-    elif settings_report.disables_server_checks:
-        has_failures = True
-        table.add_row(
-            "Claude settings.json",
-            "[red]DISABLED[/red]",
-            f"CLAUDE_CODE_AUTO_MODE_SERVER={settings_report.server_check_override!r} in "
-            f"{settings_report.path} (triggers {BUILTIN_CLASSIFIER_DEPRECATION_DATE} warning). "
-            "Run: cam claude-config --fix-settings remove",
-        )
-    elif settings_report.exists:
-        table.add_row(
-            "Claude settings.json",
-            "[green]OK[/green]",
-            f"No server-check disable override in {settings_report.path}",
-        )
-    else:
-        table.add_row(
-            "Claude settings.json",
-            "[green]OK[/green]",
-            f"{settings_report.path} absent (default server-side checks)",
-        )
-
-    # 5. Claude Desktop 3P config (read-only)
-    desktop_report = inspect_claude_desktop_3p()
-    if not desktop_report.exists:
-        if desktop_report.parse_errors or desktop_report.managed_server_checks is False:
-            has_failures = True
-            problems = [*desktop_report.parse_errors]
-            if desktop_report.managed_server_checks is False:
-                problems.append("MDM plist sets inferenceGatewayAutoModeServerChecks=false")
-            table.add_row("Claude Desktop 3P", "[red]ACTION NEEDED[/red]", "; ".join(problems))
-        else:
-            table.add_row(
-                "Claude Desktop 3P",
-                "[yellow]ACTION NEEDED[/yellow]",
-                f"{desktop_report.config_dir} not found; "
-                f"cannot confirm Gateway URL {safe_proxy_url}",
-            )
-    else:
-        issues_3p: list[str] = [*desktop_report.parse_errors]
-        url_ok, url_reason = assess_desktop_gateway_url(
-            desktop_report.gateway_url,
-            expected_proxy_url=proxy_url,
-        )
-        if not url_ok and url_reason:
-            issues_3p.append(url_reason)
-        if desktop_report.server_checks_enabled is False:
-            issues_3p.append("inferenceGatewayAutoModeServerChecks=false")
-        if desktop_report.managed_server_checks is False:
-            issues_3p.append("MDM plist sets inferenceGatewayAutoModeServerChecks=false")
-
-        if issues_3p:
-            has_failures = True
-            table.add_row("Claude Desktop 3P", "[red]ACTION NEEDED[/red]", "; ".join(issues_3p))
-        else:
-            checks_label = (
-                str(desktop_report.server_checks_enabled)
-                if desktop_report.server_checks_enabled is not None
-                else "enabled (default)"
-            )
-            detail = f"url={desktop_report.gateway_url}, serverChecks={checks_label}"
-            table.add_row("Claude Desktop 3P", "[green]OK[/green]", detail)
-
-    # 6. macOS LaunchAgent
-    svc = get_launch_agent_status()
-    if svc.installed and svc.loaded:
-        table.add_row(
-            "LaunchAgent",
-            "[green]RUNNING[/green]",
-            f"PID={svc.pid} ({svc.plist_path.name})",
-        )
-    elif svc.installed:
-        table.add_row(
-            "LaunchAgent",
-            "[yellow]INSTALLED[/yellow]",
-            f"Not currently loaded ({svc.plist_path})",
-        )
-    else:
-        table.add_row(
-            "LaunchAgent",
-            "[cyan]INFO[/cyan]",
-            "Not installed (run `cam service install` to auto-start)",
-        )
+    litellm_failed = _doctor_litellm_section(table, chosen_engine, litellm_rt)
+    cfg_failed, master_key, loopback_only = _doctor_config_section(table, chosen_engine, target)
+    proxy_failed = _doctor_proxy_env_section(
+        table, chosen_engine, litellm_rt, loopback_only=loopback_only
+    )
+    endpoint_failed = _doctor_endpoints_section(table, magpie_url, proxy_url, master_key)
+    settings_failed = _doctor_claude_settings_section(table)
+    desktop_failed = _doctor_desktop_3p_section(table, proxy_url)
+    _doctor_launch_agent_section(table)
 
     console.print(table)
-    if has_failures:
+    if any(
+        (
+            litellm_failed,
+            cfg_failed,
+            proxy_failed,
+            endpoint_failed,
+            settings_failed,
+            desktop_failed,
+        )
+    ):
         raise typer.Exit(code=1)
 
 
@@ -971,20 +1069,17 @@ def verify(
     all_ok = True
 
     async def _run_all() -> list[SafeguardProbeResult]:
-        results: list[SafeguardProbeResult] = []
-        for mode in modes:
-            results.append(
-                await verify_safeguard_roundtrip(
-                    proxy_base_url=proxy_url,
-                    model=resolved_model,
-                    api_key=resolved_key,
-                    stream=mode,
-                )
+        return [
+            await verify_safeguard_roundtrip(
+                proxy_base_url=proxy_url,
+                model=resolved_model,
+                api_key=resolved_key,
+                stream=mode,
             )
-        return results
+            for mode in modes
+        ]
 
-    probe_results = asyncio.run(_run_all())
-    for res in probe_results:
+    for res in asyncio.run(_run_all()):
         label = "SSE stream" if res.stream else "Non-stream JSON"
         if res.ok:
             console.print(

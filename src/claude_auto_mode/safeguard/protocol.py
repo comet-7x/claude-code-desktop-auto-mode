@@ -140,36 +140,36 @@ def parse_beta_header(header_value: str | None) -> list[str]:
     return [token.strip() for token in header_value.split(",") if token.strip()]
 
 
+def _extract_classifier_context(safeguards: Any) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(safeguards, list):
+        return False, "auto", {}
+    for entry in safeguards:
+        if not isinstance(entry, dict) or entry.get("type") != SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
+            continue
+        ctx = entry.get("classifier_context")
+        if not isinstance(ctx, dict):
+            return True, "auto", {}
+        sanitized = {
+            key: (
+                _sanitize_permission_mode(ctx[key])
+                if key == "permission_mode"
+                else _sanitize_context_value(ctx[key])
+            )
+            for key in _ALLOWED_CLASSIFIER_CONTEXT_KEYS
+            if key in ctx and ctx[key] is not None
+        }
+        return True, _sanitize_permission_mode(ctx.get("permission_mode")), sanitized
+    return False, "auto", {}
+
+
 def inspect_safeguard_request(
     headers: Mapping[str, str],
     body: Mapping[str, Any],
 ) -> SafeguardRequestContext:
     """Determine whether an incoming /v1/messages request expects server-side safeguards."""
     beta_value = _get_header_ci(headers, "anthropic-beta")
-    beta_tokens = parse_beta_header(beta_value)
-    has_beta = SAFEGUARDS_BETA_HEADER in beta_tokens
-
-    safeguards = body.get("safeguards")
-    has_body = False
-    permission_mode = "auto"
-    sanitized_ctx: dict[str, Any] = {}
-
-    if isinstance(safeguards, list):
-        for entry in safeguards:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("type") == SAFEGUARD_TYPE_DANGEROUS_TOOL_USE:
-                has_body = True
-                ctx = entry.get("classifier_context")
-                if isinstance(ctx, dict):
-                    for key in _ALLOWED_CLASSIFIER_CONTEXT_KEYS:
-                        if key in ctx and ctx[key] is not None:
-                            if key == "permission_mode":
-                                sanitized_ctx[key] = _sanitize_permission_mode(ctx[key])
-                            else:
-                                sanitized_ctx[key] = _sanitize_context_value(ctx[key])
-                    permission_mode = _sanitize_permission_mode(ctx.get("permission_mode"))
-                break
+    has_beta = SAFEGUARDS_BETA_HEADER in parse_beta_header(beta_value)
+    has_body, permission_mode, sanitized_ctx = _extract_classifier_context(body.get("safeguards"))
 
     return SafeguardRequestContext(
         enabled=has_beta or has_body,
