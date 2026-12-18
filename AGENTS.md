@@ -145,3 +145,21 @@ Mandatory workflow:
    ```
 
 Do not consider gateway setup complete until `4000` is listening and `cam verify --both` passes.
+
+---
+
+## 7. Agent Workspace & Workflow Directory Conventions
+
+Keep committed workflow definitions, ephemeral agent scratch files, and local tool state strictly separated:
+
+1. **Agent temporary files & one-off verification scripts (`.scratch/`, gitignored):**
+   - Prefer the agent runtime's external session temp directory (or system tempdir) for zero-footprint checks.
+   - When temporary reproducers, diagnostic outputs, one-off verification scripts, or draft plans must live inside the repository for inspection, place them exclusively under **`.scratch/`** (never in the repository root, `src/`, or `tests/`).
+   - `.gitignore` excludes `.scratch/` from Git and search tools (`ripgrep`), **not** from direct file reads—never store real `master_key`, `api_key`, proxy credential URLs, or personal `~/.claude` files inside `.scratch/`.
+   - Remove `.scratch/` artifacts when finished, or promote verified code/docs into `src/`, `tests/`, or `docs/` and pass `make check`.
+2. **Workflow definitions vs. execution outputs (never mix):**
+   - **`.github/workflows/`** (committed): authoritative location for GitHub Actions CI (`ci.yml`) and any future GitHub Agentic Workflows (`gh-aw` `.md` + `.lock.yml`). Never place execution logs or temporary runs here.
+   - **`workflows/`** (optional top-level directory, committed if ever introduced): reserved solely for version-controlled agent workflow definitions; runtime snapshots or execution outputs belong under `.scratch/` (e.g. `.scratch/runs/`).
+3. **Coding-agent tool state & personal overrides (gitignored):**
+   - Local agent tool state, caches, worktrees, and personal instructions (`.claude/`, `CLAUDE.local.md`, `.opencode/`, `.codex/`, `.cursor/`, `.aider*`) are gitignored in `.gitignore` and must never be committed.
+   - Keep personal local-only exclusions (such as private audit notes not intended for upstream) in `.git/info/exclude` or `.scratch/` rather than cluttering shared `.gitignore`.

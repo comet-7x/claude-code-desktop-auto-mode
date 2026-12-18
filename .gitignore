@@ -42,6 +42,19 @@ sidecar.local.yaml
 *.bak
 *.log
 
+# AI coding agent temporary workspaces & local tool state (never commit!)
+.scratch/
+scratch/
+.scratchpad/
+.tmp/
+tmp/
+.claude/
+CLAUDE.local.md
+.opencode/
+.codex/
+.cursor/
+.aider*
+
 # macOS
 .DS_Store
 .AppleDouble
