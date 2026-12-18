@@ -353,3 +353,10 @@ async def test_probe_handles_malformed_urls_and_non_shebang_litellm_binary(
     assert report.status.installed is True
     assert report.a2a_ok is None
     assert report.socksio_ok is None
+
+    # Symlink to a valid shebang script still resolves Python interpreter
+    real_exe = tmp_path / "real-litellm"
+    real_exe.write_text(f"#!{sys.executable}\nprint('ok')\n", encoding="utf-8")
+    link_exe = tmp_path / "link-litellm"
+    link_exe.symlink_to(real_exe)
+    assert check_litellm_socksio_support(str(link_exe)) is True

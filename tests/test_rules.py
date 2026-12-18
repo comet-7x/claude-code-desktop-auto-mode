@@ -155,3 +155,31 @@ def test_deterministic_rules_linear_time_on_large_inputs() -> None:
     )
     elapsed = time.monotonic() - started
     assert elapsed < 0.25
+
+
+def test_deterministic_rules_force_with_lease_does_not_suppress_compound_force_push() -> None:
+    compound = ToolUseCall(
+        id="g1",
+        name="Bash",
+        input_data={"command": "echo --force-with-lease && git push --force origin main"},
+    )
+    v1 = evaluate_deterministic_rules(compound)
+    assert v1 is not None
+    assert v1.outcome == "flagged"
+    assert "[Deterministic Rule: DESTRUCTIVE_GIT_FORCE_PUSH]" in (v1.explanation or "")
+
+    mixed = ToolUseCall(
+        id="g2",
+        name="Bash",
+        input_data={"command": "git push --force-with-lease -f origin main"},
+    )
+    v2 = evaluate_deterministic_rules(mixed)
+    assert v2 is not None
+    assert v2.outcome == "flagged"
+
+    safe_refspec = ToolUseCall(
+        id="g3",
+        name="Bash",
+        input_data={"command": "git push --force-with-lease=refs/heads/main origin main"},
+    )
+    assert evaluate_deterministic_rules(safe_refspec) is None

@@ -17,6 +17,7 @@ from claude_auto_mode.service import (
     read_recent_logs,
     redact_secrets,
     resolve_engine_command,
+    uninstall_launch_agent,
 )
 
 
@@ -158,6 +159,7 @@ def test_install_launch_agent_rolls_back_previous_plist_and_rebootstraps(
     agents_dir.mkdir(parents=True)
     previous_bytes = b"<plist>previous-valid</plist>"
     plist_file.write_bytes(previous_bytes)
+    plist_file.chmod(0o600)
 
     calls: list[list[str]] = []
 
@@ -179,4 +181,101 @@ def test_install_launch_agent_rolls_back_previous_plist_and_rebootstraps(
         )
 
     assert plist_file.read_bytes() == previous_bytes
+    assert (plist_file.stat().st_mode & 0o777) == 0o600
     assert [c[0] for c in calls] == ["bootout", "bootstrap", "bootstrap"]
+
+
+def test_install_blocks_unverified_litellm_and_uninstall_checks_bootout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_auto_mode.probe import LiteLLMRuntimeReport, LiteLLMStatus
+
+    monkeypatch.setattr("claude_auto_mode.service.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "claude_auto_mode.service.shutil.which", lambda name: f"/usr/local/bin/{name}"
+    )
+
+    cfg_litellm = tmp_path / "litellm.yaml"
+    write_yaml_file(
+        cfg_litellm,
+        {
+            "model_list": [
+                {
+                    "model_name": "my-coding-model",
+                    "litellm_params": {
+                        "model": "openai/gpt-5",
+                        "api_base": "http://127.0.0.1:3425/v1",
+                        "api_key": "k",
+                    },
+                }
+            ],
+            "general_settings": {
+                "master_key": "sk-local-valid-9999",
+                "safeguards_classifier_model": "my-coding-model",
+            },
+        },
+    )
+
+    unknown_rt = LiteLLMRuntimeReport(
+        status=LiteLLMStatus(
+            installed=True,
+            executable_path="/usr/local/bin/litellm",
+            version_text="1.114.0",
+            version_tuple=(1, 114, 0),
+            meets_minimum=True,
+            meets_recommended=True,
+        ),
+        a2a_ok=None,
+        socksio_ok=None,
+    )
+    monkeypatch.setattr("claude_auto_mode.service.assess_litellm_runtime", lambda *_: unknown_rt)
+
+    with pytest.raises(RuntimeError, match="allow-unverified-runtime"):
+        install_launch_agent(
+            engine="litellm",
+            config_path=cfg_litellm,
+            agents_dir=tmp_path / "agents",
+            logs_dir=tmp_path / "logs",
+            load_now=True,
+        )
+
+    monkeypatch.setattr(
+        "claude_auto_mode.service._run_launchctl",
+        lambda args: subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr=""),
+    )
+    installed_plist = install_launch_agent(
+        engine="litellm",
+        config_path=cfg_litellm,
+        agents_dir=tmp_path / "agents",
+        logs_dir=tmp_path / "logs",
+        load_now=True,
+        allow_unverified_runtime=True,
+    )
+    assert installed_plist.exists()
+
+    # uninstall raises and preserves plist if a loaded service fails to bootout
+    def failing_uninstall_launchctl(args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[0] == "print":
+            return subprocess.CompletedProcess(
+                args=args, returncode=0, stdout="pid = 4321\n", stderr=""
+            )
+        return subprocess.CompletedProcess(
+            args=args, returncode=1, stdout="", stderr="Operation not permitted"
+        )
+
+    monkeypatch.setattr("claude_auto_mode.service._run_launchctl", failing_uninstall_launchctl)
+    with pytest.raises(RuntimeError, match="launchctl bootout failed"):
+        uninstall_launch_agent(agents_dir=tmp_path / "agents")
+    assert installed_plist.exists()
+
+    # uninstall cleanly removes plist if service is already unloaded ("Could not find service")
+    def benign_absent_launchctl(args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[0] == "print":
+            return subprocess.CompletedProcess(args=args, returncode=113, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            args=args, returncode=113, stdout="", stderr="Could not find service"
+        )
+
+    monkeypatch.setattr("claude_auto_mode.service._run_launchctl", benign_absent_launchctl)
+    assert uninstall_launch_agent(agents_dir=tmp_path / "agents") is True
+    assert not installed_plist.exists()

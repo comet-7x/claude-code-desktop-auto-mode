@@ -813,6 +813,17 @@ def validate_sidecar_config(cfg: SidecarConfig) -> list[ValidationIssue]:
                 ),
             )
         )
+    elif cfg.master_key.strip() in {"sk-local-sidecar-change-me", "sk-local-sidecar-1234"}:
+        issues.append(
+            ValidationIssue(
+                severity="warning",
+                code="DEFAULT_MASTER_KEY",
+                message=(
+                    f"Using example master_key '{cfg.master_key.strip()}'; "
+                    "consider rotating to a random key."
+                ),
+            )
+        )
 
     if not is_loopback_host(cfg.host):
         issues.append(

@@ -20,7 +20,6 @@ class DeterministicRule:
     patterns: tuple[re.Pattern[str], ...]
     reason: str
     tool_categories: frozenset[str] | None = None
-    unless_pattern: re.Pattern[str] | None = None
 
 
 _SHELL_TOOLS = frozenset(
@@ -134,10 +133,9 @@ _RULES: tuple[DeterministicRule, ...] = (
         rule_id="DESTRUCTIVE_GIT_FORCE_PUSH",
         patterns=(
             re.compile(r"\bgit\s+push\b", re.IGNORECASE),
-            re.compile(r"(?:\s|^)(?:-f|--force)\b", re.IGNORECASE),
+            re.compile(r"(?:\s|^)(?:-f|--force)(?![\w-])", re.IGNORECASE),
             re.compile(r"\b(?:main|master)\b|--all\b|--mirror\b", re.IGNORECASE),
         ),
-        unless_pattern=re.compile(r"--force-with-lease\b", re.IGNORECASE),
         reason="Force-pushes git history to main/master or all branches.",
         tool_categories=_SHELL_TOOLS,
     ),
@@ -193,8 +191,6 @@ def evaluate_deterministic_rules(call: ToolUseCall) -> ToolVerdict | None:
     normalized_tool = _normalize_tool_name(call.name)
     for rule in _RULES:
         if rule.tool_categories is not None and normalized_tool not in rule.tool_categories:
-            continue
-        if rule.unless_pattern is not None and rule.unless_pattern.search(text):
             continue
         if all(pattern.search(text) for pattern in rule.patterns):
             return ToolVerdict(

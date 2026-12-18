@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Unified LiteLLM runtime diagnostics (`assess_litellm_runtime`) across `start`, `doctor`, and `service install`, surfacing `None` (unconfirmable) probes cleanly and always applying clean loopback `NO_PROXY` env in `cam start`.
   - Shared `prepare_launch_agent_spec` between `service print-plist` and `service install`, and rolled back + re-bootstrapped prior LaunchAgent plists on `launchctl bootstrap` failure.
   - Hardened URL parsing (`safe_parse_url`, `sanitize_url_for_display`) across `config`, `probe`, `claude_inspector`, and `doctor`; validated `cam init` before writing files and surfaced corrupt config errors in `cam verify`; stopped duplicating `parse_errors` into `notes` in `inspect_claude_desktop_3p`; validated `action` before backup in `fix_claude_code_settings`.
+  - Wrapped client-supplied `permission_mode` & sanitized `classifier_context` inside `<untrusted_client_context>` delimiters with `</untrusted_` tag breakout escaping; tightened `--force-with-lease` matching so compound shell commands with `--force` are not suppressed; added `--allow-unverified-runtime` opt-in protection on `cam service install`, permission preservation on LaunchAgent rollback, `bootout` failure checks on `uninstall`, symlink-safe LiteLLM shebang probing, and `DEFAULT_MASTER_KEY` warning parity for Sidecar example keys.
 
 ### Security & Reliability Hardening
 

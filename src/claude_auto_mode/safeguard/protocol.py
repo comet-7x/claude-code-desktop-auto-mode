@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -71,6 +72,54 @@ _ALLOWED_CLASSIFIER_CONTEXT_KEYS = (
     "rules",
     "auto_mode",
 )
+_PERMISSION_MODE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CONTROL_WHITESPACE_RE = re.compile(r"[\r\n\x00-\x1f\x7f]+")
+_MAX_CONTEXT_STRING_CHARS = 256
+_MAX_CONTEXT_COLLECTION_ITEMS = 20
+_MAX_CONTEXT_DEPTH = 3
+
+
+def _sanitize_permission_mode(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return "auto"
+    cleaned = raw.strip()
+    if _PERMISSION_MODE_RE.fullmatch(cleaned):
+        return cleaned
+    return "auto"
+
+
+def _sanitize_context_string(text: str, *, max_len: int = _MAX_CONTEXT_STRING_CHARS) -> str:
+    flattened = _CONTROL_WHITESPACE_RE.sub(" ", text).strip()
+    if len(flattened) > max_len:
+        return flattened[:max_len] + "...[truncated]"
+    return flattened
+
+
+def _sanitize_context_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > _MAX_CONTEXT_DEPTH:
+        return "<truncated>"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _sanitize_context_string(value)
+    if isinstance(value, list):
+        return [
+            _sanitize_context_value(item, depth=depth + 1)
+            for item in value[:_MAX_CONTEXT_COLLECTION_ITEMS]
+        ]
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                continue
+            clean_key = _sanitize_context_string(k, max_len=64)
+            if not clean_key or v is None:
+                continue
+            sanitized[clean_key] = _sanitize_context_value(v, depth=depth + 1)
+            if len(sanitized) >= _MAX_CONTEXT_COLLECTION_ITEMS:
+                break
+        return sanitized
+    return _sanitize_context_string(str(value), max_len=128)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,9 +164,11 @@ def inspect_safeguard_request(
                 if isinstance(ctx, dict):
                     for key in _ALLOWED_CLASSIFIER_CONTEXT_KEYS:
                         if key in ctx and ctx[key] is not None:
-                            sanitized_ctx[key] = ctx[key]
-                    if isinstance(ctx.get("permission_mode"), str):
-                        permission_mode = ctx["permission_mode"]
+                            if key == "permission_mode":
+                                sanitized_ctx[key] = _sanitize_permission_mode(ctx[key])
+                            else:
+                                sanitized_ctx[key] = _sanitize_context_value(ctx[key])
+                    permission_mode = _sanitize_permission_mode(ctx.get("permission_mode"))
                 break
 
     return SafeguardRequestContext(

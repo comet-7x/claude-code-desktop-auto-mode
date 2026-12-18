@@ -161,17 +161,27 @@ def check_litellm_installation(executable: str = "litellm") -> LiteLLMStatus:
 def _resolve_litellm_python(executable_path: str | None) -> str | None:
     if not executable_path:
         return None
-    exe = Path(executable_path)
     try:
-        first_line = exe.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
-    except (OSError, IndexError):
+        exe = Path(executable_path).resolve()
+        with exe.open("rb") as handle:
+            head = handle.read(512)
+    except OSError:
         return None
-    if not first_line.startswith("#!"):
+    if not head.startswith(b"#!"):
         return None
+    first_raw = head.splitlines()[0]
+    if b"\x00" in first_raw:
+        return None
+    first_line = first_raw.decode("utf-8", errors="ignore").strip()
     parts = first_line[2:].strip().split()
     if not parts:
         return None
-    return shutil.which(parts[1]) if parts[0].endswith("/env") and len(parts) > 1 else parts[0]
+    if parts[0].endswith("/env"):
+        for token in parts[1:]:
+            if token and not token.startswith("-"):
+                return shutil.which(token)
+        return None
+    return parts[0]
 
 
 def _run_litellm_python_probe(executable_path: str | None, code: str) -> bool | None:

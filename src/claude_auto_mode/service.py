@@ -6,6 +6,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -220,6 +221,7 @@ def install_launch_agent(
     agents_dir: Path = DEFAULT_LAUNCH_AGENTS_DIR,
     logs_dir: Path = DEFAULT_LOGS_DIR,
     load_now: bool = True,
+    allow_unverified_runtime: bool = False,
 ) -> Path:
     """Validate config/runtime, write plist atomically, and rollback if launchctl fails."""
     if sys.platform != "darwin":
@@ -247,13 +249,23 @@ def install_launch_agent(
                 "from litellm[extra-proxy]). Run: "
                 'uv tool install --force "litellm[proxy,extra-proxy]>=1.108.0"'
             )
+        if rt.a2a_ok is None and not allow_unverified_runtime:
+            raise RuntimeError(
+                "Unable to confirm litellm a2a-sdk runtime support (non-Python or unreadable "
+                f"launcher {spec.program_arguments[0]}). Install via uv/pip or pass "
+                "--allow-unverified-runtime to proceed anyway."
+            )
 
     expanded_logs = logs_dir.expanduser()
     expanded_logs.mkdir(parents=True, exist_ok=True)
 
     plist_file = launch_agent_plist_path(agents_dir=agents_dir)
     plist_file.parent.mkdir(parents=True, exist_ok=True)
-    previous_bytes = plist_file.read_bytes() if plist_file.exists() else None
+    previous_bytes: bytes | None = None
+    previous_mode = 0o644
+    if plist_file.exists():
+        previous_bytes = plist_file.read_bytes()
+        previous_mode = stat.S_IMODE(plist_file.stat().st_mode)
 
     plist_file.write_bytes(spec.plist_bytes)
     plist_file.chmod(0o644)
@@ -266,7 +278,7 @@ def install_launch_agent(
             # Roll back plist and attempt to restore the previously active LaunchAgent.
             if previous_bytes is not None:
                 plist_file.write_bytes(previous_bytes)
-                plist_file.chmod(0o644)
+                plist_file.chmod(previous_mode)
                 _run_launchctl(["bootstrap", domain, str(plist_file)])
             else:
                 plist_file.unlink(missing_ok=True)
@@ -274,6 +286,14 @@ def install_launch_agent(
                 f"launchctl bootstrap failed ({proc.returncode}): {proc.stderr.strip()}"
             )
     return plist_file
+
+
+_UNLOADED_STDERR_MARKERS = (
+    "could not find service",
+    "no such process",
+    "service not found",
+    "not loaded",
+)
 
 
 def uninstall_launch_agent(
@@ -285,7 +305,17 @@ def uninstall_launch_agent(
         raise RuntimeError("macOS LaunchAgent management is only supported on Darwin/macOS.")
 
     plist_file = launch_agent_plist_path(agents_dir=agents_dir)
-    _run_launchctl(["bootout", f"{_gui_domain()}/{LAUNCH_AGENT_LABEL}"])
+    prior_status = get_launch_agent_status(agents_dir=agents_dir)
+    proc = _run_launchctl(["bootout", f"{_gui_domain()}/{LAUNCH_AGENT_LABEL}"])
+    if proc.returncode != 0:
+        err_lower = proc.stderr.lower()
+        benign_absent = (not prior_status.loaded and not proc.stderr.strip()) or any(
+            marker in err_lower for marker in _UNLOADED_STDERR_MARKERS
+        )
+        if prior_status.loaded or not benign_absent:
+            raise RuntimeError(
+                f"launchctl bootout failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
     if plist_file.exists():
         plist_file.unlink()
         return True

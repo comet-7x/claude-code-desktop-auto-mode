@@ -1077,6 +1077,13 @@ def service_install(
         bool,
         typer.Option("--no-load", help="Write plist only without launchctl."),
     ] = False,
+    allow_unverified_runtime: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unverified-runtime",
+            help="Install LaunchAgent even when LiteLLM a2a-sdk support cannot be probed.",
+        ),
+    ] = False,
 ) -> None:
     """Install and start the macOS LaunchAgent background service."""
     chosen_engine, target = _resolve_engine_and_config(engine, config_path)
@@ -1090,6 +1097,7 @@ def service_install(
             host=host,
             port=port,
             load_now=not no_load,
+            allow_unverified_runtime=allow_unverified_runtime,
         )
     except Exception as exc:
         err_console.print(f"[red]Failed to install LaunchAgent:[/red] {exc}")

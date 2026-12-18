@@ -244,3 +244,9 @@ def test_sidecar_strict_from_dict_literal_limits_and_classifier_key_isolation() 
         "INVALID_SAFEGUARDS_MODE",
         "INVALID_TRANSCRIPT_LIMIT",
     }.issubset(bad_codes)
+
+    example_sidecar = SidecarConfig(
+        master_key="sk-local-sidecar-change-me",
+        classifier_model="gpt-4o-mini",
+    )
+    assert "DEFAULT_MASTER_KEY" in {i.code for i in validate_sidecar_config(example_sidecar)}
