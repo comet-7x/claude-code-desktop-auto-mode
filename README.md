@@ -142,6 +142,10 @@ After `cam doctor` and `cam verify --both` pass:
 - **Data sent to classifier:** When evaluating a tool call, both LiteLLM and the built-in Sidecar send bounded conversation context and up to the first `500` characters of each `tool_result` to your configured classifier model. Pick a trusted provider channel and a fast model so classification stays well below Claude's 30-second timeout.
 - **Security boundary warning (Sidecar):** Prompt-based LLM classification in the built-in Sidecar is **not** equivalent to Anthropic's native safety model and must **not** be relied on as a standalone strong security boundary against prompt injection. The Sidecar applies deterministic hard-deny rules first and defaults to fail-closed `fail_mode: flag` on classifier errors/timeouts, requires a non-empty `master_key` (`allow_unauthenticated` off by default), enforces loopback binding (`allow_non_loopback` off by default), caps request size (`10 MiB`) and concurrency/RPM, and isolates loopback HTTP clients from env proxies.
 - **Secret handling:** Generated config files use `0600` permissions. `cam doctor` and `cam service logs` mask API keys and bearer tokens, and `cam claude-config` never reads or prints encrypted keys from `Claude-3p`.
+- **Proxy env isolation (`socksio` / `ALL_PROXY`):** On macOS setups with shell proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`), `cam start --engine litellm` and `cam service install` automatically sanitize proxy variables for loopback-only targets (`127.0.0.1:3425`) without modifying your global shell. If you route to non-loopback targets through a SOCKS proxy, install `socksio` into the LiteLLM tool environment:
+  ```bash
+  uv tool install --force --with socksio "litellm[proxy]>=1.108.0"
+  ```
 
 ## Development & Code Quality
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -169,3 +170,122 @@ def test_cli_doctor_flags_claude_desktop_3p_gateway_v1_or_3425(
     assert res.exit_code != 0
     assert "ACTION NEEDED" in res.output
     assert "/v1" in res.output
+
+
+def test_cli_doctor_reports_proxy_env_names_without_leaking_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "sidecar.yaml"
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "sidecar",
+            "--yes",
+            "--magpie-url",
+            "http://127.0.0.1:59999",
+            "--magpie-key",
+            "test-magpie",
+            "--upstream-model",
+            "gpt-5",
+            "--classifier-model",
+            "gpt-4o-mini",
+            "--config",
+            str(cfg),
+        ],
+    )
+    monkeypatch.setenv("ALL_PROXY", "socks5://alice:topsecretpass@127.0.0.1:7890")
+    res = runner.invoke(
+        app,
+        [
+            "doctor",
+            "--engine",
+            "sidecar",
+            "--config",
+            str(cfg),
+            "--magpie-url",
+            "http://127.0.0.1:59999",
+        ],
+    )
+    assert "Proxy Environment" in res.output
+    assert "ALL_PROXY" in res.output
+    assert "topsecretpass" not in res.output
+
+
+def test_cli_start_litellm_cleans_proxy_env_only_for_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_auto_mode.probe import LiteLLMStatus
+
+    monkeypatch.setattr(
+        "claude_auto_mode.cli.check_litellm_installation",
+        lambda: LiteLLMStatus(
+            installed=True,
+            executable_path="/usr/local/bin/litellm",
+            version_text="1.114.0",
+            version_tuple=(1, 114, 0),
+            meets_minimum=True,
+            meets_recommended=True,
+        ),
+    )
+    monkeypatch.setattr(
+        "claude_auto_mode.cli.resolve_engine_command",
+        lambda **_: ["/usr/local/bin/litellm", "--config", "cfg.yaml"],
+    )
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+
+    captured_envs: list[dict[str, str] | None] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured_envs.append(kwargs.get("env"))  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(args=cmd, returncode=0)
+
+    monkeypatch.setattr("claude_auto_mode.cli.subprocess.run", fake_run)
+
+    loopback_cfg = tmp_path / "loopback-litellm.yaml"
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "litellm",
+            "--yes",
+            "--magpie-url",
+            "http://127.0.0.1:3425",
+            "--magpie-key",
+            "k",
+            "--upstream-model",
+            "gpt-5",
+            "--config",
+            str(loopback_cfg),
+        ],
+    )
+    res_loopback = runner.invoke(
+        app, ["start", "--engine", "litellm", "--config", str(loopback_cfg)]
+    )
+    assert res_loopback.exit_code == 0
+    assert captured_envs[0] is not None
+    assert "ALL_PROXY" not in captured_envs[0]
+
+    remote_cfg = tmp_path / "remote-litellm.yaml"
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--engine",
+            "litellm",
+            "--yes",
+            "--magpie-url",
+            "https://api.example.com",
+            "--magpie-key",
+            "k",
+            "--upstream-model",
+            "gpt-5",
+            "--config",
+            str(remote_cfg),
+        ],
+    )
+    res_remote = runner.invoke(app, ["start", "--engine", "litellm", "--config", str(remote_cfg)])
+    assert res_remote.exit_code == 0
+    assert captured_envs[1] is None

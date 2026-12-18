@@ -25,9 +25,13 @@ from claude_auto_mode.config import (
     EngineType,
     SidecarConfig,
     ValidationIssue,
+    build_clean_subprocess_env,
     build_litellm_config,
     default_config_path,
+    detect_proxy_env_vars,
+    engine_config_targets_loopback_only,
     generate_master_key,
+    has_socks_proxy_env,
     load_yaml_file,
     mask_secret,
     strip_provider_prefix,
@@ -417,17 +421,38 @@ def start(
         )
         raise typer.Exit(code=1)
     if not status.meets_minimum:
+        detail = (
+            status.error
+            if status.version_text is None and status.error
+            else f"litellm {status.version_text} is below minimum 1.107.0."
+        )
         err_console.print(
-            f"[red]litellm {status.version_text} is below minimum 1.107.0.[/red] "
+            f"[red]{detail}[/red] "
             'Upgrade with: [cyan]uv tool install --upgrade "litellm[proxy]>=1.108.0"[/cyan]'
         )
         raise typer.Exit(code=1)
 
     cmd = resolve_engine_command(engine="litellm", config_path=target, host=host, port=port)
+    loopback_only = engine_config_targets_loopback_only("litellm", raw)
+    proxy_vars = detect_proxy_env_vars()
+    sub_env: dict[str, str] | None = None
+    if loopback_only and proxy_vars:
+        console.print(
+            "[yellow]Loopback-only LiteLLM targets detected; stripping proxy env vars for "
+            f"subprocess ({', '.join(proxy_vars)}).[/yellow]"
+        )
+        sub_env = build_clean_subprocess_env()
+    elif not loopback_only and proxy_vars and has_socks_proxy_env():
+        console.print(
+            "[yellow]Non-loopback targets with SOCKS proxy env vars detected "
+            f"({', '.join(proxy_vars)}); keeping proxy env. If startup fails with socksio "
+            'error, run: uv tool install --force --with socksio "litellm[proxy]>=1.108.0"[/yellow]'
+        )
+
     console.print(
         f"[green]Starting LiteLLM Proxy {status.version_text}[/green] on http://{host}:{port}"
     )
-    proc = subprocess.run(cmd, check=False)  # noqa: S603
+    proc = subprocess.run(cmd, env=sub_env, check=False)  # noqa: S603
     raise typer.Exit(code=proc.returncode)
 
 
@@ -507,10 +532,17 @@ def doctor(
             table.add_row("LiteLLM CLI", "[red]MISSING[/red]", "Install litellm[proxy]>=1.108.0")
         elif not litellm_info.meets_minimum:
             has_failures = True
+            msg = (
+                litellm_info.error
+                if litellm_info.version_text is None and litellm_info.error
+                else f"{litellm_info.version_text} (< 1.107.0 required)"
+            )
             table.add_row(
                 "LiteLLM Version",
-                "[red]TOO OLD[/red]",
-                f"{litellm_info.version_text} (< 1.107.0 required)",
+                "[red]VERSION ERROR[/red]"
+                if litellm_info.version_text is None
+                else "[red]TOO OLD[/red]",
+                msg,
             )
         elif not litellm_info.meets_recommended:
             table.add_row(
@@ -534,12 +566,14 @@ def doctor(
 
     # 2. Config validation
     master_key: str | None = None
+    loopback_only = True
     if not target.exists():
         has_failures = True
         table.add_row("Gateway Config", "[red]MISSING[/red]", f"{target} does not exist")
     else:
         try:
-            _, issues = _load_and_validate(chosen_engine, target)
+            raw_cfg, issues = _load_and_validate(chosen_engine, target)
+            loopback_only = engine_config_targets_loopback_only(chosen_engine, raw_cfg)
             master_key, _ = _extract_proxy_defaults(chosen_engine, target)
             errors = [i for i in issues if i.severity == "error"]
             warns = [i for i in issues if i.severity == "warning"]
@@ -566,7 +600,35 @@ def doctor(
             has_failures = True
             table.add_row("Gateway Config", "[red]ERROR[/red]", str(exc))
 
-    # 3. Magpie & Local Proxy checks
+    # 3. Proxy environment check (print names only, never values/credentials)
+    proxy_vars = detect_proxy_env_vars()
+    if proxy_vars:
+        var_names = ", ".join(proxy_vars)
+        if loopback_only:
+            table.add_row(
+                "Proxy Environment",
+                "[yellow]ACTION NEEDED[/yellow]",
+                f"PROXY_ENVIRONMENT: proxy env detected ({var_names}); "
+                "use cleaned env for loopback gateway (cam start/service auto-clean)",
+            )
+        elif has_socks_proxy_env():
+            table.add_row(
+                "Proxy Environment",
+                "[yellow]ACTION NEEDED[/yellow]",
+                f"PROXY_ENVIRONMENT: SOCKS proxy env detected ({var_names}) with non-loopback "
+                "targets; ensure socksio is installed "
+                '(uv tool install --force --with socksio "litellm[proxy]>=1.108.0")',
+            )
+        else:
+            table.add_row(
+                "Proxy Environment",
+                "[cyan]INFO[/cyan]",
+                f"Proxy env vars active ({var_names}) for non-loopback targets",
+            )
+    else:
+        table.add_row("Proxy Environment", "[green]OK[/green]", "No proxy env vars detected")
+
+    # 4. Magpie & Local Proxy checks
     async def _probe_endpoints() -> tuple[ModelDiscoveryResult, ModelDiscoveryResult]:
         magpie_res = await discover_gateway_models(magpie_url)
         proxy_res = await discover_gateway_models(proxy_url, api_key=master_key)
@@ -847,6 +909,14 @@ def service_print_plist(
     """Render the macOS LaunchAgent plist to stdout without installing it."""
     chosen_engine = _detect_default_engine(engine)
     target = _resolve_config_path(chosen_engine, config_path)
+    loopback_only = True
+    if target.exists():
+        try:
+            loopback_only = engine_config_targets_loopback_only(
+                chosen_engine, load_yaml_file(target)
+            )
+        except Exception:
+            loopback_only = True
     cmd = resolve_engine_command(
         engine=chosen_engine,
         config_path=target,
@@ -854,7 +924,10 @@ def service_print_plist(
         port=port,
         litellm_bin="/usr/local/bin/litellm" if chosen_engine == "litellm" else None,
     )
-    plist_xml = build_launch_agent_plist(program_arguments=cmd).decode("utf-8")
+    plist_xml = build_launch_agent_plist(
+        program_arguments=cmd,
+        loopback_only=loopback_only,
+    ).decode("utf-8")
     typer.echo(plist_xml)
 
 

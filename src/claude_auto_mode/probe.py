@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from claude_auto_mode.config import is_loopback_url
+from claude_auto_mode.config import build_clean_subprocess_env, is_loopback_url
 from claude_auto_mode.constants import (
     CLAUDE_CLASSIFIER_HARD_TIMEOUT_SECONDS,
     MIN_LITELLM_VERSION,
@@ -24,6 +24,10 @@ from claude_auto_mode.constants import (
 from claude_auto_mode.safeguard.protocol import SseStreamAccumulator
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_LITELLM_VERSION_LINE_RE = re.compile(
+    r"^\s*LiteLLM:\s*Current\s+Version\s*=\s*(\d+)\.(\d+)\.(\d+)\b",
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +78,14 @@ def parse_semver(text: str) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
+def parse_litellm_version_output(stdout: str) -> tuple[int, int, int] | None:
+    """Parse LiteLLM version strictly from the explicit 'LiteLLM: Current Version = ...' line."""
+    match = _LITELLM_VERSION_LINE_RE.search(stdout)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
 def check_litellm_installation(executable: str = "litellm") -> LiteLLMStatus:
     """Check whether litellm is installed and meets minimum/recommended versions."""
     resolved = shutil.which(executable)
@@ -94,6 +106,7 @@ def check_litellm_installation(executable: str = "litellm") -> LiteLLMStatus:
             capture_output=True,
             text=True,
             timeout=15,
+            env=build_clean_subprocess_env(),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -107,17 +120,21 @@ def check_litellm_installation(executable: str = "litellm") -> LiteLLMStatus:
             error=f"Failed to run litellm --version: {exc}",
         )
 
-    combined = (proc.stdout or proc.stderr or "").strip()
-    parsed = parse_semver(combined)
-    if parsed is None:
+    parsed = parse_litellm_version_output(proc.stdout or "")
+    if proc.returncode != 0 or parsed is None:
+        err_detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        summary = err_detail[-1] if err_detail else f"exit code {proc.returncode}"
         return LiteLLMStatus(
             installed=True,
             executable_path=resolved,
-            version_text=combined or None,
+            version_text=None,
             version_tuple=None,
             meets_minimum=False,
             meets_recommended=False,
-            error=f"Could not parse version from output: {combined!r}",
+            error=(
+                "Could not find 'LiteLLM: Current Version = ...' in litellm --version stdout "
+                f"({summary})."
+            ),
         )
 
     return LiteLLMStatus(

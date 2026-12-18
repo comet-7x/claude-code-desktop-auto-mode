@@ -143,6 +143,10 @@ cam verify --both
 - **安全边界说明（Sidecar）：** 内置 Sidecar 的提示词 LLM 分类并非 Anthropic 原生安全分类器的等价替代品，**不能单独作为防提示词注入的强安全边界**。Sidecar 会在调用 LLM 前优先执行确定性硬拒绝规则，并在分类失败/超时时默认采用 fail-closed 的 `fail_mode: flag`；同时默认强制校验非空 `master_key`、默认拒绝绑定非回环地址、限制请求体体积（`10 MiB`）与并发/速率，并为回环上游独立绕过系统代理环境变量。
 - **超时控制：** 分类器单次评估需控制在 `30` 秒内（侧车默认 `25` 秒超时），建议选用响应速度较快的模型担任分类器。
 - **密钥安全：** 生成的配置文件权限自动设为 `0600`，`cam doctor` 与 `cam service logs` 会自动对 Bearer Token 与 `sk-` 密钥脱敏，且 `cam claude-config` 不会读取或打印 `Claude-3p` 中的加密密钥。
+- **代理环境变量与 `socksio` 隔离：** 若宿主机 shell 设置了 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `SOCKS_PROXY`，直接运行 `litellm` 可能触发 `ImportError: Using SOCKS proxy, but the 'socksio' package is not installed`。当目标均为本地回环地址（如 `127.0.0.1:3425`）时，`cam start --engine litellm` 与 `cam service install` 会自动为子进程/LaunchAgent 清理代理变量，且 `cam doctor` 会显示 `Proxy Environment` 提示（仅显示变量名）。若上游是非回环地址且依赖 SOCKS 代理，请将 `socksio` 装入 LiteLLM 工具环境：
+  ```bash
+  uv tool install --force --with socksio "litellm[proxy]>=1.108.0"
+  ```
 
 ## 开发与代码规范
 

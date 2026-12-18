@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deterministic pre-classifier rules**: added prompt-injection-immune hard-deny patterns in `safeguard/rules.py` evaluated prior to LLM calls.
 - **Stricter `cam doctor` inspection**: treat unreadable/malformed Claude Desktop 3P configs, `:3425` or `/v1` gateway URLs, and unconfirmed `127.0.0.1:4000` setups as `ACTION NEEDED`, while treating unset `inferenceGatewayAutoModeServerChecks` as enabled-by-default only when `:4000` is confirmed.
 - **LiteLLM config lint**: warn when `model_name` contains `claude` against Magpie `:3425` (as LiteLLM skips local classification for `claude*` model names).
+- **Network & proxy environment automation**:
+  - Added Section 6 network/proxy rules to `AGENTS.md` and `CLAUDE.md`.
+  - `cam start --engine litellm` automatically strips `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`SOCKS_PROXY` (and lowercase variants) for loopback-only configs without altering global shell env, and advises `--with socksio` when non-loopback targets use SOCKS proxies.
+  - `cam service install` & `print-plist` inject `NO_PROXY=127.0.0.1,localhost,::1` and blank out proxy variables in LaunchAgent `EnvironmentVariables` for loopback-only targets.
+  - `cam doctor` adds a `Proxy Environment` check displaying variable names only (never values/credentials).
+  - Hardened LiteLLM version detection to parse strictly from `LiteLLM: Current Version = ...` stdout lines rather than arbitrary stderr text.
 
 ## [0.1.0] - 2026-12-17
 

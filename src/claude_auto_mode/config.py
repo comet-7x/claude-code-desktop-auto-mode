@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -38,6 +40,19 @@ def generate_master_key(prefix: str = "sk-local-cam") -> str:
     return f"{prefix}-{secrets.token_urlsafe(24)}"
 
 
+PROXY_ENV_VARS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "SOCKS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "socks_proxy",
+)
+LOOPBACK_NO_PROXY = "127.0.0.1,localhost,::1"
+
+
 def is_loopback_host(host: str) -> bool:
     """Return True when host is an explicit loopback host."""
     return host.strip().lower() in {"127.0.0.1", "localhost", "::1"}
@@ -47,6 +62,34 @@ def is_loopback_url(url: str) -> bool:
     """Return True when url targets a loopback host (safe to bypass HTTP/SOCKS env proxies)."""
     host = (urlparse(url).hostname or "").lower()
     return is_loopback_host(host)
+
+
+def detect_proxy_env_vars(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Return non-empty proxy variable names present in environ (never values)."""
+    env = os.environ if environ is None else environ
+    return [name for name in PROXY_ENV_VARS if env.get(name, "").strip()]
+
+
+def has_socks_proxy_env(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True if any configured proxy env var uses SOCKS or ALL_PROXY/SOCKS_PROXY."""
+    env = os.environ if environ is None else environ
+    for name in PROXY_ENV_VARS:
+        val = env.get(name, "").strip().lower()
+        if not val:
+            continue
+        if name.lower().startswith(("socks", "all_")) or val.startswith("socks"):
+            return True
+    return False
+
+
+def build_clean_subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of environ with proxy vars stripped and loopback NO_PROXY set."""
+    env = dict(os.environ if environ is None else environ)
+    for name in PROXY_ENV_VARS:
+        env.pop(name, None)
+    env["NO_PROXY"] = LOOPBACK_NO_PROXY
+    env["no_proxy"] = LOOPBACK_NO_PROXY
+    return env
 
 
 def validate_http_url(url: str, *, field_name: str) -> list[ValidationIssue]:
@@ -654,3 +697,30 @@ def validate_engine_config(
     if port_override is not None:
         cfg.port = port_override
     return validate_sidecar_config(cfg)
+
+
+def litellm_config_targets_loopback_only(raw: dict[str, Any]) -> bool:
+    """Return True when every model_list entry specifies a loopback api_base."""
+    model_list = raw.get("model_list")
+    if not isinstance(model_list, list) or not model_list:
+        return False
+    for entry in model_list:
+        if not isinstance(entry, dict):
+            return False
+        params = entry.get("litellm_params")
+        if not isinstance(params, dict):
+            return False
+        api_base = params.get("api_base")
+        if not isinstance(api_base, str) or not api_base.strip():
+            return False
+        if not is_loopback_url(api_base):
+            return False
+    return True
+
+
+def engine_config_targets_loopback_only(engine: EngineType, raw: dict[str, Any]) -> bool:
+    """Return True when all upstream/classifier targets in raw config are loopback."""
+    if engine == "litellm":
+        return litellm_config_targets_loopback_only(raw)
+    cfg = SidecarConfig.from_dict(raw)
+    return is_loopback_url(cfg.upstream_base_url) and is_loopback_url(cfg.classifier_base_url)

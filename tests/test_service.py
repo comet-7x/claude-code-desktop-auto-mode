@@ -46,11 +46,25 @@ def test_resolve_engine_command_and_plist(tmp_path: Path) -> None:
     plist_bytes = build_launch_agent_plist(
         program_arguments=cmd,
         logs_dir=tmp_path / "logs",
+        loopback_only=True,
     )
     parsed = plistlib.loads(plist_bytes)
     assert parsed["RunAtLoad"] is True
     assert parsed["KeepAlive"] is True
     assert parsed["ProgramArguments"] == cmd
+    assert parsed["EnvironmentVariables"]["NO_PROXY"] == "127.0.0.1,localhost,::1"
+    assert parsed["EnvironmentVariables"]["ALL_PROXY"] == ""
+    assert parsed["EnvironmentVariables"]["HTTP_PROXY"] == ""
+
+    remote_plist = plistlib.loads(
+        build_launch_agent_plist(
+            program_arguments=cmd,
+            logs_dir=tmp_path / "logs",
+            loopback_only=False,
+        )
+    )
+    assert remote_plist["EnvironmentVariables"]["NO_PROXY"] == "127.0.0.1,localhost,::1"
+    assert "ALL_PROXY" not in remote_plist["EnvironmentVariables"]
 
 
 def test_redact_secrets_and_read_recent_logs(tmp_path: Path) -> None:

@@ -6,8 +6,12 @@ from pathlib import Path
 
 from claude_auto_mode.config import (
     SidecarConfig,
+    build_clean_subprocess_env,
     build_litellm_config,
+    detect_proxy_env_vars,
+    engine_config_targets_loopback_only,
     generate_master_key,
+    has_socks_proxy_env,
     is_loopback_url,
     load_yaml_file,
     mask_secret,
@@ -128,3 +132,35 @@ def test_helpers_mask_and_normalize() -> None:
     assert is_loopback_url("http://127.0.0.1:3425") is True
     assert is_loopback_url("http://localhost:4000/v1") is True
     assert is_loopback_url("https://api.example.com/v1") is False
+
+
+def test_proxy_env_detection_and_loopback_target_inspection() -> None:
+    sample_env = {
+        "PATH": "/usr/bin",
+        "HTTP_PROXY": "http://user:pw@127.0.0.1:7890",
+        "all_proxy": "socks5://127.0.0.1:7891",
+        "HTTPS_PROXY": "",
+    }
+    assert detect_proxy_env_vars(sample_env) == ["HTTP_PROXY", "all_proxy"]
+    assert has_socks_proxy_env(sample_env) is True
+    assert has_socks_proxy_env({"HTTP_PROXY": "http://127.0.0.1:7890"}) is False
+
+    cleaned = build_clean_subprocess_env(sample_env)
+    assert "HTTP_PROXY" not in cleaned
+    assert "all_proxy" not in cleaned
+    assert cleaned["NO_PROXY"] == "127.0.0.1,localhost,::1"
+    assert cleaned["no_proxy"] == "127.0.0.1,localhost,::1"
+
+    loopback_cfg = build_litellm_config(
+        coding_model_name="my-coding-model",
+        upstream_coding_model_id="gpt-5",
+        magpie_openai_base_url="http://127.0.0.1:3425/v1",
+    )
+    assert engine_config_targets_loopback_only("litellm", loopback_cfg) is True
+
+    remote_cfg = build_litellm_config(
+        coding_model_name="my-coding-model",
+        upstream_coding_model_id="gpt-5",
+        magpie_openai_base_url="https://api.openai.com/v1",
+    )
+    assert engine_config_targets_loopback_only("litellm", remote_cfg) is False

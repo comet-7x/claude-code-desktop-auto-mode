@@ -89,3 +89,54 @@ Keep modules small, single-purpose, and cleanly separated:
   - Update both `README.md` and `README.zh-CN.md`.
   - Add an ADR under `docs/decisions/` for significant architectural decisions.
   - Run `make check` and `make precommit-run` before committing.
+
+---
+
+## 6. Network and Proxy Environment Rules
+
+When running or debugging the local gateway, treat proxy environment variables as a known
+failure source. LiteLLM/httpx may read `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+`SOCKS_PROXY`, and their lowercase variants even when the actual upstream is loopback
+(`127.0.0.1:3425`). If the LiteLLM tool environment does not include `socksio`, startup
+(and even `litellm --version`) fails with:
+
+`ImportError: Using SOCKS proxy, but the 'socksio' package is not installed`
+
+Mandatory workflow:
+
+1. Do not misdiagnose this as an invalid `config.yaml` or as a LiteLLM version problem.
+2. Check proxy variables by name only; never print proxy credentials or full sensitive URLs.
+3. If upstream and classifier URLs are loopback, `cam start --engine litellm` automatically strips
+   proxy environment variables for its subprocess without altering the user's global shell. If
+   invoking `litellm` directly, run with proxy variables removed:
+
+   ```bash
+   env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+       -u http_proxy -u https_proxy -u all_proxy \
+       -u SOCKS_PROXY -u socks_proxy \
+       cam start --engine litellm
+   ```
+
+4. For persistent LaunchAgent usage, `cam service install` generates a sanitized environment:
+   - sets `NO_PROXY=127.0.0.1,localhost,::1` and `no_proxy=127.0.0.1,localhost,::1`
+   - sets proxy variables to empty strings when all inference targets are loopback
+5. If any upstream or classifier URL is non-loopback, do not silently strip proxy settings.
+   Instead require the proxy stack to be functional and install `socksio` into the LiteLLM tool env:
+
+   ```bash
+   uv tool install --force --with socksio "litellm[proxy]>=1.108.0"
+   ```
+
+6. `cam doctor` must surface a `Proxy Environment` / `PROXY_ENVIRONMENT` warning/action item when
+   SOCKS or HTTP(S) proxy variables are present (listing variable names only, never values).
+7. `cam` must parse LiteLLM versions only from the explicit `LiteLLM: Current Version = ...`
+   stdout line. Never infer the version from arbitrary stderr text or tracebacks.
+8. After any proxy-related fix, require:
+
+   ```bash
+   lsof -nP -iTCP:4000 -sTCP:LISTEN
+   cam doctor --engine litellm
+   cam verify --both
+   ```
+
+Do not consider gateway setup complete until `4000` is listening and `cam verify --both` passes.

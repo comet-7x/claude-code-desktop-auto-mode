@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import httpx
 import pytest
 
 from claude_auto_mode.config import SidecarConfig
 from claude_auto_mode.probe import (
+    check_litellm_installation,
     discover_gateway_models,
+    parse_litellm_version_output,
     parse_semver,
     verify_safeguard_roundtrip,
 )
@@ -21,6 +24,41 @@ def test_parse_semver_variants() -> None:
     assert parse_semver("LiteLLM: Current Version 1.108.0") == (1, 108, 0)
     assert parse_semver("litellm 1.107.2") == (1, 107, 2)
     assert parse_semver("no version here") is None
+
+
+def test_parse_litellm_version_output_strict() -> None:
+    noisy_stdout = (
+        "10:44:55 - LiteLLM:WARNING: host 127.0.0.1 or python 3.13.1\n"
+        "10:44:57 - LiteLLM Proxy:ERROR: proxy_server.py:3104 - UI missing\n\n"
+        "LiteLLM: Current Version = 1.114.0\n"
+    )
+    assert parse_litellm_version_output(noisy_stdout) == (1, 114, 0)
+    assert parse_litellm_version_output("Traceback: python3.13 httpx 0.29.0") is None
+
+
+def test_check_litellm_installation_ignores_stderr_tracebacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("claude_auto_mode.probe.shutil.which", lambda _: "/usr/local/bin/litellm")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+    seen_envs: list[dict[str, str] | None] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_envs.append(kwargs.get("env"))  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=1,
+            stdout="",
+            stderr="File python3.13/site-packages/httpx 0.29.0\nImportError: socksio missing",
+        )
+
+    monkeypatch.setattr("claude_auto_mode.probe.subprocess.run", fake_run)
+    status = check_litellm_installation()
+    assert status.installed is True
+    assert status.version_tuple is None
+    assert status.meets_minimum is False
+    assert seen_envs[0] is not None
+    assert "ALL_PROXY" not in seen_envs[0]
 
 
 @pytest.mark.asyncio

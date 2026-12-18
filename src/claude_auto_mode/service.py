@@ -12,7 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from claude_auto_mode.config import EngineType, load_yaml_file, validate_engine_config
+from claude_auto_mode.config import (
+    LOOPBACK_NO_PROXY,
+    PROXY_ENV_VARS,
+    EngineType,
+    engine_config_targets_loopback_only,
+    load_yaml_file,
+    validate_engine_config,
+)
 from claude_auto_mode.constants import (
     DEFAULT_HOST,
     DEFAULT_LAUNCH_AGENTS_DIR,
@@ -88,6 +95,7 @@ def build_launch_agent_plist(
     program_arguments: list[str],
     label: str = LAUNCH_AGENT_LABEL,
     logs_dir: Path = DEFAULT_LOGS_DIR,
+    loopback_only: bool = True,
     extra_env: dict[str, str] | None = None,
 ) -> bytes:
     """Render a macOS launchd plist XML payload."""
@@ -99,7 +107,14 @@ def build_launch_agent_plist(
         "PATH",
         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     )
-    env_vars: dict[str, str] = {"PATH": path_env}
+    env_vars: dict[str, str] = {
+        "PATH": path_env,
+        "NO_PROXY": LOOPBACK_NO_PROXY,
+        "no_proxy": LOOPBACK_NO_PROXY,
+    }
+    if loopback_only:
+        for var in PROXY_ENV_VARS:
+            env_vars[var] = ""
     if extra_env:
         env_vars.update(extra_env)
 
@@ -161,6 +176,7 @@ def install_launch_agent(
         joined = "; ".join(f"{e.code}: {e.message}" for e in errors)
         raise ValueError(f"Refusing to install LaunchAgent with invalid config: {joined}")
 
+    loopback_only = engine_config_targets_loopback_only(engine, raw)
     cmd = resolve_engine_command(engine=engine, config_path=expanded_cfg, host=host, port=port)
     expanded_logs = logs_dir.expanduser()
     expanded_logs.mkdir(parents=True, exist_ok=True)
@@ -168,6 +184,7 @@ def install_launch_agent(
     plist_bytes = build_launch_agent_plist(
         program_arguments=cmd,
         logs_dir=expanded_logs,
+        loopback_only=loopback_only,
     )
     plist_file = launch_agent_plist_path(agents_dir=agents_dir)
     plist_file.parent.mkdir(parents=True, exist_ok=True)

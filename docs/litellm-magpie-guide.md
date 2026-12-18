@@ -33,5 +33,9 @@ Critical rules checked by `cam validate`:
 Start foreground (`cam start --engine litellm`) or install as a macOS LaunchAgent (`cam service install --engine litellm`), then verify end-to-end:
 
 ```bash
+lsof -nP -iTCP:4000 -sTCP:LISTEN
+cam doctor --engine litellm
 cam verify --both
 ```
+
+> **Proxy Environment Note (`ALL_PROXY` / `socksio`):** If your shell exports SOCKS/HTTP proxy variables, `litellm` fails with `ImportError: Using SOCKS proxy, but the 'socksio' package is not installed` unless `socksio` is installed or proxy variables are cleared. `cam start --engine litellm` and `cam service install` automatically strip/clear proxy variables for loopback-only configs. If running `litellm` manually or targeting non-loopback endpoints via SOCKS, either clear proxy variables for the command (`env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u SOCKS_PROXY -u http_proxy -u https_proxy -u all_proxy -u socks_proxy ...`) or install `socksio` (`uv tool install --force --with socksio "litellm[proxy]>=1.108.0"`).
